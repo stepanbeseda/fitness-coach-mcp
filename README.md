@@ -17,9 +17,10 @@ OAuth 2.1 gateway on your own server:
 - **Hevy** (`hevy-mcp/`, upstream [`chrisdoc/hevy-mcp`](https://github.com/chrisdoc/hevy-mcp) 6.2.1). It covers
   strength-training history, routines, exercise templates and writing routines and workouts.
 - **Coach memory** (`coach-mcp/`, custom server on SQLite). It stores goals, constraints (injuries, available
-  days, equipment), a dated training plan with status, and a notes log. On top of that it computes:
+  days), the equipment of your gym, a dated training plan with status, and a notes log. On top of that it computes:
   - a deterministic daily briefing (green / yellow / red) that the coach reads with `get_daily_briefing`;
   - goal progress (race predictions, VO2max);
+  - a check of proposed exercises against the equipment your gym has (`set_equipment`, `check_equipment`);
   - detraining and strength load-spike alerts tied to the endurance goal, in the briefing and the weekly report;
   - nightly Garmin and Hevy history for trends beyond 28 days, a weekly report, strength progress (estimated
     1RM) and correlations;

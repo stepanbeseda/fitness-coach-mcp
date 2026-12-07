@@ -17,7 +17,7 @@ from coach_mcp.store import (
 # The schema version of the strength tables: the only number that changes when this migration is renumbered.
 STRENGTH_VERSION = 5
 # The latest schema version (Telegram removed); the other number pinned by hand.
-LATEST_VERSION = 12
+LATEST_VERSION = 13
 # The migration that drops the state of the removed Telegram push (derived from the migration text).
 PUSH_REMOVED_VERSION = next(i + 1 for i, script in enumerate(MIGRATIONS) if "DROP TABLE telegram_inbound" in script)
 PUSH_TABLES = {"briefing_runs", "alert_state", "weekly_reports", "telegram_inbound"}
@@ -1553,8 +1553,9 @@ def test_the_push_migration_drops_only_the_push_tables(db_path, monkeypatch):
         _raw(db_path, "INSERT INTO telegram_inbound (id, bot_id, next_update_id, advanced_at) VALUES (1, '1', 5, 'x')")
         before = _tables(db_path)
         assert PUSH_TABLES <= before and _user_version(db_path) == PUSH_REMOVED_VERSION - 1
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:PUSH_REMOVED_VERSION])  # later ones add tables
     new = Store(db_path)
-    assert _user_version(db_path) == SCHEMA_VERSION
+    assert _user_version(db_path) == PUSH_REMOVED_VERSION
     assert _tables(db_path) == before - PUSH_TABLES
     goal, session, note = new.get_goal(goal_id), new.get_session(session_id), new.get_note(note_id)
     assert goal is not None and goal["title"] == "Keep me"
@@ -1586,3 +1587,62 @@ def test_downgrade_push_sql_returns_to_the_version_before(db_path, monkeypatch):
     assert goal is not None and goal["title"] == "Keep me"
     record_briefing_sent(old, date(2026, 10, 8), "green", {"load_spike": (True, True)})
     assert alert_states(old)["load_spike"]["value"] == 1
+
+
+# ------------------------------------------------------------------ gym equipment
+
+EQUIPMENT_VERSION = next(i + 1 for i, script in enumerate(MIGRATIONS) if "CREATE TABLE gym_equipment" in script)
+# The downgrade line of coach-mcp/README.md ("Gym equipment"); keep the two in sync.
+DOWNGRADE_EQUIPMENT_SQL = "BEGIN IMMEDIATE; DROP TABLE gym_equipment; PRAGMA user_version = 12; COMMIT;"
+
+
+def _master(path) -> list[tuple]:
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall()
+    finally:
+        conn.close()
+
+
+def test_gym_equipment_is_one_replaced_profile(store):
+    assert store.gym_equipment() is None
+    store.set_gym_equipment(["barbell", "cable"], "Leg press, dumbbells up to 40 kg")
+    first = store.gym_equipment()
+    assert first is not None
+    assert first["available"] == ["barbell", "cable"] and first["details"] == "Leg press, dumbbells up to 40 kg"
+    assert datetime.fromisoformat(first["updated_at"]).tzinfo is not None
+    store.set_gym_equipment([], None)
+    second = store.gym_equipment()
+    assert second is not None and second["available"] == [] and second["details"] is None
+
+
+def test_gym_equipment_table_rejects_bad_rows(store, db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        for row in ((2, "[]", None), (1, "{}", None), (1, "nope", None), (1, "[]", ""), (1, "[]", "x" * 2001)):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO gym_equipment (id, available, details, updated_at) VALUES (?, ?, ?, 'now')", row)
+    finally:
+        conn.close()
+
+
+def test_the_equipment_migration_keeps_the_data_and_its_downgrade_returns(db_path, monkeypatch):
+    assert EQUIPMENT_VERSION == 13
+    with monkeypatch.context() as m:
+        m.setattr(store_module, "MIGRATIONS", MIGRATIONS[: EQUIPMENT_VERSION - 1])
+        old = Store(db_path)
+        goal_id = old.insert_goal({"title": "Keep me"})
+        before = _master(db_path)
+    with monkeypatch.context() as m:
+        m.setattr(store_module, "MIGRATIONS", MIGRATIONS[:EQUIPMENT_VERSION])
+        new = Store(db_path)
+        assert _user_version(db_path) == EQUIPMENT_VERSION
+        assert new.get_goal(goal_id) is not None and new.gym_equipment() is None
+        new.set_gym_equipment(["machine"], None)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(DOWNGRADE_EQUIPMENT_SQL)
+    finally:
+        conn.close()
+    assert _user_version(db_path) == EQUIPMENT_VERSION - 1
+    assert _master(db_path) == before

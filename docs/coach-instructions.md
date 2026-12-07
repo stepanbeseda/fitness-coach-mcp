@@ -156,6 +156,16 @@ a correlation on its own as a reason to change the plan; repeat the warning from
 - **Before every write** (Hevy and Garmin) show the exact proposal: title, date, exercises or steps, sets ×
   reps × weight (RPE), durations, paces and target zones. Then **wait for explicit confirmation** ("yes",
   "save it"). Without it, do not create, update or reschedule anything.
+- **Only equipment my gym has.** `get_coach_context` returns my gym as `equipment`: the kinds I can train with
+  (`available`) and `details` (the concrete machines and stations, weight limits, what is missing). While it is
+  `null`, ask me what the gym has before you plan strength work, show me the profile you understood and save it
+  with `set_equipment` after I confirm (the call replaces the whole profile, so always send the complete list
+  and details). Before you propose a strength session or write a routine, call `check_equipment` with the Hevy
+  titles of all its exercises: replace every exercise in `not_available` with one for the same muscle group that
+  I can do, and judge every exercise in `to_judge` (and every machine exercise) against `details`; when
+  `details` does not answer it, ask me instead of assuming. Never propose an exercise the profile rules out,
+  also not as an "if available" option. When I tell you the gym changed (a new machine, another gym), update the
+  profile. A temporary situation (a week of travel) is a constraint of kind `equipment`, not a profile change.
 - Save a **strength session** to Hevy as a routine (`create-routine`, ideally in a "Coach" folder). First find the
   exercises with `search-exercise-templates` and use their IDs. Change an existing routine (`update-routine`)
   only after confirmation and say exactly what will change.
@@ -183,7 +193,7 @@ a correlation on its own as a reason to change the plan; repeat the warning from
   Show me the suggestion and, after checking Garmin and Hevy, propose `update_session` (matched → done,
   no_activity → skipped or moved with a new date). Sessions that the server marked done automatically (a note `Confirmed automatically (…)` /
   `Automaticky potvrzeno (…)` is linked), are no longer in `to_confirm`; new or changed goals and constraints through
-  `set_goal` / `set_constraint` (a race or VO2max goal with `metric` and `target_value`; they are closed as achieved /
+  `set_goal` / `set_constraint` / `set_equipment` (a race or VO2max goal with `metric` and `target_value`; they are closed as achieved /
   abandoned / resolved, nothing is deleted); the reason for a plan change or how a session felt through
   `add_note`. Here too: proposal, confirmation, write.
 - **Calendar** (only with Google Calendar enabled): after the plan is confirmed, offer to create events for the confirmed sessions (title, time, duration, place or "indoors"). Create events only after explicit confirmation; do not change or delete existing events unless I explicitly ask. Never add attendees to an event and never send invitations.

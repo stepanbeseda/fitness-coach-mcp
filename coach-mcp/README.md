@@ -20,6 +20,8 @@ stay as `superseded`.
 | `get_plan` | read | sessions in a date range (default this week, max. 92 days) and a completion summary: counts of planned / done / skipped / moved, overdue planned sessions, `completion_rate`; past planned sessions carry a suggested status `suggestion` (see Plan reconciliation) |
 | `set_goal` | write | creates a goal, or (with `goal_id`) changes the given fields; closed with status `achieved` / `abandoned`; a measurable goal gets a `metric` and a `target_value` (see Goal progress) |
 | `set_constraint` | write | creates a constraint (`kind` + title + details), or changes the given fields; status `resolved` once it no longer applies |
+| `set_equipment` | write | saves the gym equipment profile: the kinds of equipment the athlete can train with (`barbell`, `dumbbell`, `kettlebell`, `cable`, `machine`, `smith_machine`, `plate`, `band`, `suspension`) and free-text `details` (concrete machines, weight limits); every call replaces the whole profile (see Gym equipment) |
+| `check_equipment` | read | checks Hevy exercise titles against the profile: per title the equipment its name states and `allowed` true / false / null; `not_available` and `to_judge` list the titles to replace or to judge |
 | `save_plan` | write | saves the plan for one ISO week: replaces planned sessions from today on (the old ones stay as `superseded`), keeps done, skipped, moved and past ones |
 | `update_session` | write | sets a session's status (`planned` / `done` / `skipped` / `moved`); `moved` with `new_date` creates a linked planned copy; `done` is refused for a session dated after today; optional note; optional `rpe` 1–10 with `done` (the session effort the athlete stated, counted in `session_load`) |
 | `add_note` | write | adds a dated note to the log, optionally linked to a session |
@@ -265,12 +267,43 @@ covered by the Hevy strength history is matched only with the watch. Without the
 (`COACH_HISTORY_ENABLED=false`) no suggestions are made. The briefing names yesterday's planned sessions
 with `no_activity` (alert above).
 
+## Gym equipment
+
+The coach should propose only exercises the athlete can do in their gym. The profile has two parts:
+
+- `available`: the kinds of equipment, picked from a fixed list: `barbell`, `dumbbell`, `kettlebell`, `cable`,
+  `machine`, `smith_machine`, `plate`, `band`, `suspension`. Bodyweight needs nothing and is always allowed.
+- `details`: free text for what the kinds cannot say, e.g. `lat pulldown, leg press, dumbbells up to 40 kg,
+  pull-up bar, no squat rack`.
+
+`set_equipment` replaces the whole profile (an empty `available` is a valid profile: bodyweight only);
+`get_coach_context` returns it as `equipment`, `null` until the first save. A constraint of kind `equipment` is
+still possible for a temporary situation (a week in a hotel gym); the profile is the standing answer.
+
+`check_equipment` takes up to 60 exercise titles as Hevy names them. Hevy's exercise templates, as `hevy-mcp`
+returns them, carry no equipment field, but the title names the equipment: usually as the last group in
+parentheses (`Lat Pulldown (Cable)`), sometimes as a word (`Kettlebell Curl`). The server reads only that and
+never guesses. Per title it returns `equipment` and `allowed`:
+
+| `allowed` | `reason` | Meaning |
+|---|---|---|
+| `true` | | the kind is in the profile, or the exercise is bodyweight |
+| `false` | `not_available` | the title names a kind the profile does not have: the coach replaces the exercise |
+| `null` | `unknown_equipment` | the title names no kind, or two (`Pull Up`, `EZ Bar Biceps Curl`): the coach judges it against `details` |
+| `null` | `equipment_not_set` | no profile is stored yet: the coach asks what the gym has |
+
+The check is on the kind only. Whether the gym has the concrete machine (`Leg Press (Machine)` when `machine` is
+available) is for the coach to judge from `details`; the server cannot tell. The check does not block anything
+either: routines are written to Hevy by `hevy-mcp`, which `coach-mcp` does not sit in front of. The coach
+instructions make the check a step before every strength proposal.
+
 ## Data
 
 - `goals`: a goal (title, optionally `target`, `target_date`, `target_result`, a measurable `metric` and its
   `target_value`), status `active` / `achieved` / `abandoned`.
 - `athlete_constraints`: a constraint of kind `injury` / `limitation` / `availability` / `equipment` / `other`
   with a title and free text, status `active` / `resolved`.
+- `gym_equipment`: the one gym equipment profile (the available kinds as a JSON list, free-text details).
 - `sessions`: a session with date, type (`running`, `cycling`, `swimming`, `strength`, `mobility`, `other`),
   description and optionally intensity, duration, distance and a link to a Garmin workout or Hevy routine.
   Statuses: `planned`, `done`, `skipped`, `moved` (the original record stays and the copy on the new date points
@@ -296,7 +329,7 @@ Schema version 12 dropped four tables: `briefing_runs`, `alert_state`, `weekly_r
 They held the state of the removed Telegram push (which briefings and Monday reports were sent, the last state of
 each alert, the `getUpdates` offset) and no data of the athlete.
 
-The schema version (now 12) is in `PRAGMA user_version`; migrations are forward-only (an ordered list of SQL scripts, each
+The schema version (now 13) is in `PRAGMA user_version`; migrations are forward-only (an ordered list of SQL scripts, each
 in one transaction). An older image refuses to open a newer database so that it does not damage it. Online backups
 (`python -m coach_mcp backup`, called by `scripts/backup.sh`) and restore (`python -m coach_mcp restore`): see
 `docs/operations.md` (section Backups); the `coach-data` volume is the only copy of this data.
@@ -309,7 +342,20 @@ and names the procedure below. Every version these procedures go back to is olde
 check out that commit (`git checkout <commit>`) and start it the way it was started then,
 `docker compose up -d --build --no-deps coach-mcp`. Come back with `git checkout main` and `scripts/deploy.sh`.
 
-**Going back to a version with Telegram** (schema 12 → 11). An older image refuses a database with schema 12
+**Going back to a version without the gym equipment profile** (schema 13 → 12). An older image refuses a database
+with schema 13 (`database schema version 13 is newer`). Before deploying the older version, drop the table
+`gym_equipment`; the stored profile is lost (write it down first if you want to enter it again), everything else
+stays. The service must be stopped; run the commands one at a time:
+
+```bash
+docker compose stop coach-mcp
+docker compose run --rm --no-deps -T --entrypoint python coach-mcp -c 'import sqlite3, sys; c = sqlite3.connect("file:/data/coach/coach.db?mode=rw", uri=True); v = c.execute("PRAGMA user_version").fetchone()[0]; v == 13 or sys.exit(f"schema version {v}, expected 13: nothing changed"); c.executescript("BEGIN IMMEDIATE; DROP TABLE gym_equipment; PRAGMA user_version = 12; COMMIT;"); print("schema version", c.execute("PRAGMA user_version").fetchone()[0])'
+```
+
+The second command must print `schema version 12`. Then deploy the older version. When the command prints
+`… nothing changed`, the database does not have schema 13 and nothing changed.
+
+**Going back to a version with Telegram** (schema 12 → 11). Run the 13 → 12 procedure above first. An older image refuses a database with schema 12
 (`database schema version 12 is newer`). Migration 12 dropped the tables `briefing_runs`, `alert_state`,
 `weekly_reports` and `telegram_inbound`, and their content cannot be brought back. Before deploying the older
 version, recreate the four tables empty, as version 11 expects them; every goal, constraint, plan, note and history

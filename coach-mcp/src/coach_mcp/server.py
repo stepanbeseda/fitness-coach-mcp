@@ -43,8 +43,14 @@ INSTRUCTIONS = (
     "the training plan by date and a notes log. Call get_coach_context at the start of every planning "
     "conversation; still read fresh Garmin and Hevy data. "
     "Dates are YYYY-MM-DD in the athlete's local time zone. "
-    "set_goal, set_constraint, save_plan, update_session and add_note change the stored state: show the "
-    "proposal and get explicit confirmation first. "
+    "set_goal, set_constraint, set_equipment, save_plan, update_session and add_note change the stored "
+    "state: show the proposal and get explicit confirmation first. "
+    "Gym equipment is a profile of its own (get_coach_context: equipment): the kinds of equipment the "
+    "athlete can train with and free-text details (concrete machines, weight limits). While it is null, ask "
+    "what the gym has before planning strength work and save it with set_equipment. Propose only exercises "
+    "the profile allows: run check_equipment over the Hevy titles before proposing a strength session or "
+    "creating a Hevy routine, replace every title in not_available and judge those in to_judge against "
+    "the details. "
     "Nothing is deleted: goals end as achieved or abandoned, constraints as resolved, replaced sessions "
     "as superseded. "
     "get_daily_briefing returns today's verdict (green / yellow / red) with its numbers, missing data, "
@@ -85,6 +91,10 @@ INSTRUCTIONS = (
 
 GoalStatus = Literal["active", "achieved", "abandoned"]
 ConstraintKind = Literal["injury", "limitation", "availability", "equipment", "other"]
+# Keep in step with equipment.CATALOGUE (a test compares them).
+EquipmentKey = Literal[
+    "barbell", "dumbbell", "kettlebell", "cable", "machine", "smith_machine", "plate", "band", "suspension"
+]
 ConstraintStatus = Literal["active", "resolved"]
 SessionStatus = Literal["planned", "done", "skipped", "moved"]
 
@@ -190,8 +200,8 @@ def build_server(
     @tool("get_coach_context", _read("Coach context"))
     async def get_coach_context() -> Any:
         """Everything the coach should remember, in one call: active goals with days remaining, active
-        constraints (injuries, limitations, availability, equipment), this week's planned and completed
-        sessions, the planned sessions of the last 7 days that carry a suggestion (to_confirm) and the
+        constraints (injuries, limitations, availability), the gym equipment profile (equipment; null
+        until set_equipment saved one), this week's planned and completed sessions, the planned sessions of the last 7 days that carry a suggestion (to_confirm) and the
         latest 10 notes. Call it first in every planning conversation."""
         return tools.get_coach_context(store, today())
 
@@ -266,6 +276,42 @@ def build_server(
         return tools.set_constraint(
             store, today(), constraint_id=constraint_id, kind=kind, title=title, details=details, status=status
         )
+
+    @tool("set_equipment", _write("Set gym equipment", idempotent=True))
+    async def set_equipment(
+        available: Annotated[
+            list[EquipmentKey],
+            Field(max_length=9, description="Every kind of equipment the athlete can train with; may be empty."),
+        ],
+        details: Annotated[
+            str | None,
+            Field(
+                max_length=2000,
+                description="Free text: the concrete machines and stations, weight limits, bars and benches "
+                "(e.g. 'lat pulldown, leg press, dumbbells up to 40 kg, pull-up bar'). Omit or empty for none.",
+            ),
+        ] = None,
+    ) -> Any:
+        """Save the athlete's gym equipment; the call replaces the whole stored profile (list and details).
+        available holds the kinds of equipment (bodyweight needs none and is always allowed); details names
+        what the kinds cannot say: which machines there are, how heavy the weights go, what is missing.
+        Only after the athlete confirmed."""
+        return tools.set_equipment(store, available=list(available), details=details)
+
+    @tool("check_equipment", _read("Check exercises against the gym equipment"))
+    async def check_equipment(
+        exercises: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=200)]],
+            Field(min_length=1, max_length=60, description="Exercise titles exactly as Hevy names them."),
+        ],
+    ) -> Any:
+        """Check exercise titles against the stored gym equipment before proposing or saving a strength
+        session or a Hevy routine. Per title: equipment (read from the Hevy title, e.g. 'Lat Pulldown
+        (Cable)' -> cable; null when the title names none) and allowed: true, false (reason not_available:
+        replace the exercise) or null (reason unknown_equipment: judge it from the profile's details;
+        reason equipment_not_set: ask the athlete what the gym has and save it with set_equipment).
+        not_available and to_judge list those titles again."""
+        return tools.check_equipment(store, exercises=list(exercises))
 
     @tool("save_plan", _write("Save week plan", idempotent=True))
     async def save_plan(

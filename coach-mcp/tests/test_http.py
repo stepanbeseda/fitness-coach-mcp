@@ -63,8 +63,10 @@ EXPECTED_TOOLS = {
     "get_correlations",
     "get_weather_forecast",
     "get_goal_progress",
+    "set_equipment",
+    "check_equipment",
 }
-WRITE_TOOLS = {"set_goal", "set_constraint", "save_plan", "update_session", "add_note"}
+WRITE_TOOLS = {"set_goal", "set_constraint", "set_equipment", "save_plan", "update_session", "add_note"}
 # Tools that reach an outside service (garmin-mcp, Open-Meteo); every other tool only touches the local store.
 OPEN_WORLD_TOOLS = {"get_daily_briefing", "get_weather_forecast"}
 
@@ -159,7 +161,7 @@ async def test_initialize_list_and_annotations(app):
             if name in WRITE_TOOLS:
                 assert ann["destructiveHint"] is False
                 assert "only after the athlete confirmed" in tool["description"].lower()
-                assert ann["idempotentHint"] is (name == "save_plan")
+                assert ann["idempotentHint"] is (name in {"save_plan", "set_equipment"})
         assert "distance_km" in json.dumps(by_name["save_plan"]["inputSchema"])
         status_schema = by_name["update_session"]["inputSchema"]["properties"]["status"]
         assert sorted(status_schema["enum"]) == ["done", "moved", "planned", "skipped"]
@@ -908,3 +910,22 @@ async def test_weather_log_has_no_coordinates(settings, store, caplog, restore_l
     assert "weather status=error reason=unreachable" in caplog.text
     for secret in ("48.21", "16.37", "48.2082", "47.07", "15.44"):
         assert secret not in caplog.text, secret
+
+
+# ------------------------------------------------------------------ gym equipment
+
+
+@pytest.mark.anyio
+async def test_equipment_tools_over_http(app):
+    async with running_client(app) as client:
+        r = await call_tool(client, "set_equipment", {"available": ["barbell", "rings"]})
+        assert r["isError"] is True  # the schema offers only the catalogue
+        saved = payload(await call_tool(client, "set_equipment", {"available": ["cable", "barbell"], "details": "Leg press"}))
+        assert saved["equipment"]["available"] == ["barbell", "cable"]
+        ctx = payload(await call_tool(client, "get_coach_context", {}))
+        assert ctx["equipment"] == saved["equipment"]
+        out = payload(
+            await call_tool(client, "check_equipment", {"exercises": ["Lat Pulldown (Cable)", "Leg Press (Machine)", "Pull Up"]})
+        )
+        assert out["not_available"] == ["Leg Press (Machine)"] and out["to_judge"] == ["Pull Up"]
+        assert (await call_tool(client, "check_equipment", {"exercises": []}))["isError"] is True
