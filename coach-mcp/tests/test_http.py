@@ -65,6 +65,7 @@ EXPECTED_TOOLS = {
     "get_goal_progress",
     "set_equipment",
     "check_equipment",
+    "get_exercise_rotation",
 }
 WRITE_TOOLS = {"set_goal", "set_constraint", "set_equipment", "save_plan", "update_session", "add_note"}
 # Tools that reach an outside service (garmin-mcp, Open-Meteo); every other tool only touches the local store.

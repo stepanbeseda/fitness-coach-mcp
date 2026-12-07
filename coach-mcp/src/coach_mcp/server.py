@@ -22,7 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
-from . import __version__, goals, plan, strength, tools, trends
+from . import __version__, goals, plan, rotation, strength, tools, trends
 from . import correlations
 from .auth import BackendToken, BearerAuthMiddleware
 from .clock import LocalClock
@@ -51,6 +51,10 @@ INSTRUCTIONS = (
     "the profile allows: run check_equipment over the Hevy titles before proposing a strength session or "
     "creating a Hevy routine, replace every title in not_available and judge those in to_judge against "
     "the details. "
+    "Rotate exercises: get_exercise_rotation tells per exercise how many weeks in a row it has been done "
+    "(change_due after a block of about 6 weeks) and which rested exercises can return. Keep the 2-4 main "
+    "compound lifts for the whole block so that their progression stays measurable, change the accessories "
+    "that are change_due, and do not bring one back before its pause is over. "
     "Nothing is deleted: goals end as achieved or abandoned, constraints as resolved, replaced sessions "
     "as superseded. "
     "get_daily_briefing returns today's verdict (green / yellow / red) with its numbers, missing data, "
@@ -448,6 +452,29 @@ def build_server(
             end_date=end_date,
             plateau_weeks=plateau_weeks,
             limit=limit,
+        )
+
+    @tool("get_exercise_rotation", _read("Exercise rotation"))
+    async def get_exercise_rotation(
+        weeks: Annotated[int, Field(ge=8, le=52, description="How many weeks back to look, ending today (8-52).")] = 16,
+        block_weeks: Annotated[
+            int, Field(ge=3, le=12, description="A run of this many weeks or more is due for a change (3-12).")
+        ] = 6,
+        pause_weeks: Annotated[
+            int, Field(ge=2, le=12, description="Weeks an exercise rests before it can return (2-12).")
+        ] = 4,
+    ) -> Any:
+        """Which exercises the athlete keeps repeating, from the stored Hevy history: call it before proposing
+        a strength session or a new block. Per exercise: muscle_group, sessions, last_date, the equipment its
+        title names and allowed (as in check_equipment), and status. in_use (last done within 14 days):
+        run_start and run_weeks of the unbroken stretch (a gap over 14 days ends a run; run_open true means it
+        may have started before the window) and change_due when run_weeks >= block_weeks. resting:
+        weeks_since_last and can_return when weeks_since_last >= pause_weeks. muscle_groups lists per group
+        the titles in_use, change_due and can_return (never one the equipment rules out). Keep the block's
+        main lifts and swap the accessories that are change_due for another exercise of the same muscle group
+        that is can_return or was not done in the window."""
+        return rotation.get_exercise_rotation(
+            store, today(), weeks=weeks, block_weeks=block_weeks, pause_weeks=pause_weeks
         )
 
     @tool("search_notes", _read("Search notes"))

@@ -21,6 +21,8 @@ OAuth 2.1 gateway on your own server:
   - a deterministic daily briefing (green / yellow / red) that the coach reads with `get_daily_briefing`;
   - goal progress (race predictions, VO2max);
   - a check of proposed exercises against the equipment your gym has (`set_equipment`, `check_equipment`);
+  - exercise rotation: which exercises you have repeated for a whole block and which have rested long enough
+    to return (`get_exercise_rotation`);
   - detraining and strength load-spike alerts tied to the endurance goal, in the briefing and the weekly report;
   - nightly Garmin and Hevy history for trends beyond 28 days, a weekly report, strength progress (estimated
     1RM) and correlations;

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Exercise rotation in `coach-mcp`.
+
+- New read tool `get_exercise_rotation`: per exercise of the stored Hevy history the length of its current run
+  (`change_due` after a block of about 6 weeks) or its rest (`can_return` after a pause of 4 weeks), with the
+  muscle group and the equipment check. The coach instructions keep the main lifts for a block and rotate the
+  accessories: paste the new [docs/coach-instructions.md](docs/coach-instructions.md) into the claude.ai Project.
+  No schema change.
+
 Gym equipment profile in `coach-mcp`.
 
 - New tools `set_equipment` (write; the kinds of equipment the athlete can train with and free-text details) and

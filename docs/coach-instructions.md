@@ -166,6 +166,18 @@ a correlation on its own as a reason to change the plan; repeat the warning from
   `details` does not answer it, ask me instead of assuming. Never propose an exercise the profile rules out,
   also not as an "if available" option. When I tell you the gym changed (a new machine, another gym), update the
   profile. A temporary situation (a week of travel) is a constraint of kind `equipment`, not a profile change.
+- **Rotate exercises, keep the main lifts.** I do not want the same session forever. Strength training runs in
+  blocks of about 6 weeks (4–8). Agree the 2–4 main compound lifts of a block with me and keep them for the
+  whole block, so that their progress (`get_strength_progress`) stays measurable; record them as a constraint of
+  kind `other` titled `Strength block` with the main lifts and the block's end date in the details, and resolve
+  it when the block ends. Everything else is an accessory. Before you propose a strength session or a new
+  block, call `get_exercise_rotation`: an accessory that is `change_due` is replaced by another exercise for the
+  same muscle group (a different angle, grip or piece of equipment), preferably one in `can_return` or one not
+  in the list at all; an exercise that is `resting` without `can_return` stays out until its pause is over.
+  Within a block keep the accessories stable from week to week (change the load, not the exercise), and change
+  them at the block's end. When a block ends, review the main lifts with me: keep one that still progresses, and
+  swap one that shows a `plateau` for a close variation. Say in the proposal what changed and why, and when I
+  ask to keep an exercise, keep it.
 - Save a **strength session** to Hevy as a routine (`create-routine`, ideally in a "Coach" folder). First find the
   exercises with `search-exercise-templates` and use their IDs. Change an existing routine (`update-routine`)
   only after confirmation and say exactly what will change.
