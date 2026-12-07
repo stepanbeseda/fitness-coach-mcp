@@ -1,11 +1,10 @@
-"""Morning briefing rules and rendering: pure functions, no I/O and no clock.
+"""Daily briefing rules and rendering: pure functions, no I/O and no clock.
 
 The verdict (green / yellow / red) comes from four criteria taken from the Garmin
 recovery snapshot. A missing input never makes the verdict greener: it caps it at
-yellow and is named in the message. Alerts are conditions evaluated once a day; an
-alert is *new* when it holds now and did not hold at the previous evaluation, except event alerts
-(yesterday's missed workout in Garmin's calendar and yesterday's planned session without an activity), which
-are new whenever they hold. The load alerts (detraining, load spike) come from the stored history (``load.py``).
+yellow and is named in the text. Alerts are conditions evaluated at every call: an alert is listed while it
+holds, and nothing is remembered between calls. The load alerts (detraining, load spike) come from the stored
+history (``load.py``).
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .load import ACWR_LOW, WINDOW_DAYS
 from .messages import DEFAULT_LANGUAGE, Texts, texts
-from .push import PushMessage
 from .reconcile import MATCHED_TYPES
 from .values import finite
 
@@ -39,9 +37,6 @@ ALERT_KEYS = (
     "detraining",
     "load_spike",
 )
-# Event alerts are about a different object each day (yesterday's workouts and planned sessions), so they are
-# not edge-triggered: "it held yesterday too" must not hide today's new event.
-EVENT_ALERTS = frozenset({"missed_workout", "missed_planned_session"})
 # Conditions from the stored history (load.py), not from Garmin's live read; both are states.
 LOAD_ALERTS = frozenset({"detraining", "load_spike"})
 # Garmin acwrStatus values that mean "outside the optimal range" (each catalogue in ``messages`` names
@@ -57,7 +52,7 @@ RESTING_HR_DELTA = 5
 MAX_MESSAGE_BYTES = 4000
 
 _RANK = {"green": 0, "yellow": 1, "red": 2}
-# Coloured circle per verdict (large green / yellow / red circle) and the warning sign for new alerts.
+# Coloured circle per verdict (large green / yellow / red circle) and the warning sign for alerts.
 _CIRCLE = {"green": "\U0001f7e2", "yellow": "\U0001f7e1", "red": "\U0001f534"}
 _WARNING = "\u26a0\ufe0f"
 _WS = re.compile(r"\s+")
@@ -328,23 +323,20 @@ def alert_conditions(
     return out
 
 
-def is_new(holds: bool | None, row: Mapping[str, Any] | None, day: date, *, event: bool = False) -> bool:
-    """Holds now and (an event alert, or never seen, or did not hold last time, or was already announced today)."""
-    if event:
-        return holds is True
-    return holds is True and (row is None or row["value"] == 0 or row["fired_on"] == day.isoformat())
-
-
 # -------------------------------------------------------------------- briefing
 
 
 @dataclass(frozen=True)
 class Briefing:
     payload: dict[str, Any]
-    message: PushMessage
+    title: str  # first line in the athlete's language: verdict circle, level, date
+    body: str
     verdict: Level
-    waiting: bool
-    alert_updates: dict[str, tuple[bool, bool]]
+
+    @property
+    def text(self) -> str:
+        """The briefing in the athlete's language: the title line, a blank line, the body."""
+        return f"{self.title}\n\n{self.body}"
 
 
 def _garmin_today(t: Texts, scheduled: Mapping[str, Any] | None, day: date) -> list[str]:
@@ -524,9 +516,7 @@ def load_spike_parts(t: Texts, fields: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _guard_bytes(text: str, limit: int) -> str:
-    """Cut ``text`` to ``limit`` UTF-8 bytes. Telegram accepts at most 4096 characters per message, and a
-    UTF-8 byte count is never smaller than the character count (UTF-16 units included), so a byte limit
-    below 4096 always fits."""
+    """Cut ``text`` to ``limit`` UTF-8 bytes, so third-party names in it cannot grow the tool result without bound."""
     raw = text.encode()
     if len(raw) <= limit:
         return text
@@ -541,13 +531,14 @@ def render(
     data: GarminData,
     planned: Sequence[Mapping[str, Any]],
     garmin_today: Sequence[str],
-    new_alerts: Sequence[str],
+    alerts: Sequence[str],
     nights_below: int | None,
     missed_sessions: Sequence[str] = (),
     missed_stale: bool = False,
     language: str = DEFAULT_LANGUAGE,
     load: LoadSignals | None = None,
-) -> PushMessage:
+) -> tuple[str, str]:
+    """The (title, body) of the briefing text."""
     t = texts(language)
     sep = t.decimal_separator
     lines = [t.verdict.format(level=t.level[verdict], advice=t.advice[verdict])]
@@ -604,13 +595,13 @@ def render(
     else:
         lines.append(t.today_nothing)
 
-    if new_alerts:
+    if alerts:
         lines.append(t.alerts)
         lines.extend(
-            f"- {_alert_text(t, key, data, day, nights_below, missed_sessions, missed_stale, load)}" for key in new_alerts
+            f"- {_alert_text(t, key, data, day, nights_below, missed_sessions, missed_stale, load)}" for key in alerts
         )
 
-    alerting = bool(new_alerts)
+    alerting = bool(alerts)
     title = t.title.format(
         circle=_CIRCLE[verdict],
         warning=f" {_WARNING}" if alerting else "",
@@ -619,7 +610,7 @@ def render(
     )
     # Title, blank line and body together must fit MAX_MESSAGE_BYTES.
     body = _guard_bytes("\n".join(lines), MAX_MESSAGE_BYTES - len(title.encode()) - 2)
-    return PushMessage(title=title, body=body)
+    return title, body
 
 
 def missed_check_predates_sync(
@@ -647,7 +638,6 @@ def build_briefing(
     day: date,
     data: GarminData,
     sessions: Sequence[Mapping[str, Any]],
-    alert_rows: Mapping[str, Mapping[str, Any]],
     yesterday_sessions: Sequence[Mapping[str, Any]] = (),
     checked_at: Mapping[int, str] | None = None,
     language: str = DEFAULT_LANGUAGE,
@@ -658,10 +648,7 @@ def build_briefing(
     criteria = criteria_from_snapshot(data.snapshot, nights)
     verdict, missing = decide_verdict({key: criteria[key]["level"] for key in CRITERIA})
     conditions = alert_conditions(day, data, nights, yesterday_sessions, load)
-    new = {
-        key: is_new(holds, alert_rows.get(key), day, event=key in EVENT_ALERTS) for key, holds in conditions.items()
-    }
-    new_alerts = [key for key in ALERT_KEYS if new[key]]
+    holding = [key for key in ALERT_KEYS if conditions[key] is True]
     garmin_today = _garmin_today(t, data.scheduled, day)
     planned = list(sessions)
     stale = missed_check_predates_sync(yesterday_sessions, checked_at or {}, data.last_sync)
@@ -672,7 +659,7 @@ def build_briefing(
         payload_criteria[key] = (
             {"level": "missing"} if entry["level"] is None else {k: v for k, v in entry.items()}
         )
-    message = render(
+    title, body = render(
         day,
         verdict,
         criteria,
@@ -680,7 +667,7 @@ def build_briefing(
         data,
         planned,
         garmin_today,
-        new_alerts,
+        holding,
         nights,
         _missed_session_names(t, yesterday_sessions),
         missed_stale=stale,
@@ -694,20 +681,11 @@ def build_briefing(
         "missing": missing,
         "planned": planned,
         "garmin_today": garmin_today,
-        "alerts": [{"key": key, "holds": conditions[key], "new": new[key]} for key in ALERT_KEYS],
+        "alerts": [{"key": key, "holds": conditions[key]} for key in ALERT_KEYS],
         "garmin": {
             "auth": "no_credentials" if data.credentials_missing else data.auth or "unreachable",
             "calls": dict(data.calls),
         },
-        "push": {"text": message.text},
+        "text": f"{title}\n\n{body}",
     }
-    # Wait only for what can still arrive during the morning: last night's sleep and HRV value (the
-    # HRV baseline does not appear within hours, so a missing baseline never waits).
-    sleep_or_hrv_missing = "sleep" in missing or not hrv_night_present(data.snapshot)
-    return Briefing(
-        payload=payload,
-        message=message,
-        verdict=verdict,
-        waiting=sleep_or_hrv_missing and not data.auth_problem,
-        alert_updates={key: (holds, new[key]) for key, holds in conditions.items() if holds is not None},
-    )
+    return Briefing(payload=payload, title=title, body=body, verdict=verdict)

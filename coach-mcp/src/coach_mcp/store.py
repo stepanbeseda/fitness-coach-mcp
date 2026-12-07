@@ -243,6 +243,14 @@ ALTER TABLE alert_state_new RENAME TO alert_state;
     """
 ALTER TABLE sessions ADD COLUMN rpe INTEGER CHECK (rpe IS NULL OR (typeof(rpe) = 'integer' AND rpe BETWEEN 1 AND 10));
 """,
+    # Telegram removed: the state of the pushed messages (sent briefings and Monday reports, the edge-triggered
+    # alert state) and the getUpdates offset have no reader left.
+    """
+DROP TABLE briefing_runs;
+DROP TABLE alert_state;
+DROP TABLE weekly_reports;
+DROP TABLE telegram_inbound;
+""",
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -308,15 +316,6 @@ def _insert_note(conn: sqlite3.Connection, day: date, text: str, session_id: int
     )
     assert cur.lastrowid is not None
     return cur.lastrowid
-
-
-def _set_inbound(conn: sqlite3.Connection, bot_id: str, next_update_id: int | None, at: datetime) -> None:
-    conn.execute(
-        "INSERT INTO telegram_inbound (id, bot_id, next_update_id, advanced_at) VALUES (1, ?, ?, ?) "
-        "ON CONFLICT(id) DO UPDATE SET bot_id = excluded.bot_id, next_update_id = excluded.next_update_id, "
-        "advanced_at = excluded.advanced_at",
-        (bot_id, next_update_id, at.astimezone(UTC).isoformat(timespec="seconds")),
-    )
 
 
 def _insert_session(
@@ -403,10 +402,6 @@ class Transaction:
 
     def insert_note(self, day: date, text: str, session_id: int | None = None) -> int:
         return _insert_note(self._conn, day, text, session_id)
-
-    def set_inbound(self, bot_id: str, next_update_id: int | None, at: datetime) -> None:
-        _set_inbound(self._conn, bot_id, next_update_id, at)
-
 
 class Store:
     def __init__(self, path: Path) -> None:
@@ -601,46 +596,6 @@ class Store:
         """
         with self._conn() as conn, conn:
             return _set_session_status(conn, session_id, status, new_date, note, rpe)
-
-    # ------------------------------------------------------------ briefing
-
-    def briefing_sent(self, day: date) -> bool:
-        return bool(self._all("SELECT 1 FROM briefing_runs WHERE date = ?", (day.isoformat(),)))
-
-    def weekly_report_sent(self, week: str) -> bool:
-        return bool(self._all("SELECT 1 FROM weekly_reports WHERE week = ?", (week,)))
-
-    def record_weekly_report_sent(self, week: str) -> None:
-        """Remember that the Monday report of the ISO week ``week`` (``2026-W41``) went out.
-
-        A second call for the same week raises ``sqlite3.IntegrityError``.
-        """
-        with self._conn() as conn, conn:
-            conn.execute("INSERT INTO weekly_reports (week, sent_at) VALUES (?, ?)", (week, _now()))
-
-    def alert_states(self) -> dict[str, dict[str, Any]]:
-        """Alert key -> ``{value, evaluated_on, fired_on}`` for every alert evaluated so far."""
-        rows = self._all("SELECT key, value, evaluated_on, fired_on FROM alert_state")
-        return {row["key"]: {k: v for k, v in row.items() if k != "key"} for row in rows}
-
-    def record_briefing_sent(self, day: date, verdict: str, alerts: Mapping[str, tuple[bool, bool]]) -> None:
-        """Record a successful scheduled push and the alert states it evaluated, in one transaction.
-
-        ``alerts`` maps a key to ``(holds, new)`` and contains only conditions whose value is known.
-        A second call for the same day raises ``sqlite3.IntegrityError``.
-        """
-        with self._conn() as conn, conn:
-            conn.execute(
-                "INSERT INTO briefing_runs (date, verdict, sent_at) VALUES (?, ?, ?)",
-                (day.isoformat(), verdict, _now()),
-            )
-            for key, (holds, new) in alerts.items():
-                conn.execute(
-                    "INSERT INTO alert_state (key, value, evaluated_on, fired_on) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, evaluated_on = excluded.evaluated_on, "
-                    "fired_on = COALESCE(excluded.fired_on, alert_state.fired_on)",
-                    (key, int(holds), day.isoformat(), day.isoformat() if new else None),
-                )
 
     # ------------------------------------------------------------- history
 
@@ -872,37 +827,11 @@ class Store:
         rows = self._all("SELECT covered_from, synced_on FROM prediction_sync WHERE id = 1")
         return rows[0] if rows else None
 
-    # ---------------------------------------------------- two-way Telegram
-
-    def inbound_state(self) -> dict[str, Any] | None:
-        rows = self._all("SELECT bot_id, next_update_id, advanced_at FROM telegram_inbound WHERE id = 1")
-        return rows[0] if rows else None
-
-    def advance_inbound(self, bot_id: str, next_update_id: int | None, at: datetime) -> None:
-        """Remember that every update of the bot ``bot_id`` below ``next_update_id`` was handled, as of ``at``.
-
-        None: no update was seen yet (the next call asks without an offset).
-        """
-        with self._conn() as conn, conn:
-            _set_inbound(conn, bot_id, next_update_id, at)
-
     # --------------------------------------------------------------- notes
 
-    def insert_note(
-        self,
-        day: date,
-        text: str,
-        session_id: int | None = None,
-        *,
-        inbound: tuple[str, int, datetime] | None = None,
-    ) -> int:
-        """``inbound``: (bot id, next update id, now) of the Telegram update the note came from, stored in the
-        same transaction, so a restart can neither lose the note nor store it twice."""
+    def insert_note(self, day: date, text: str, session_id: int | None = None) -> int:
         with self._conn() as conn, conn:
-            note_id = _insert_note(conn, day, text, session_id)
-            if inbound is not None:
-                _set_inbound(conn, *inbound)
-            return note_id
+            return _insert_note(conn, day, text, session_id)
 
     def latest_notes(self, limit: int) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM notes ORDER BY date DESC, id DESC LIMIT ?", (limit,))

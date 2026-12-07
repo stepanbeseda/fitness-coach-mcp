@@ -13,29 +13,21 @@ from fakes import (
     FakeClock,
     FakeGarmin,
     FakeHistorySource,
-    FakePush,
     FakeStrengthSource,
-    FakeTelegram,
     StopLoop,
-    fake_garmin_app,
-    fake_garmin_running,
 )
 
 from conftest import BACKEND_TOKEN, MCP_HEADERS, TODAY, auth_headers, call_tool, payload, running_client
 from coach_mcp.__main__ import configure_logging
 from coach_mcp.config import Settings
-from coach_mcp.garmin import GarminData, GarminReader
-from coach_mcp.push import TelegramPush
-from coach_mcp.scheduler import compose_briefing
+from coach_mcp.garmin import GarminData
+from coach_mcp.compose import compose_briefing
 from coach_mcp.server import create_app
 from coach_mcp.store import SCHEMA_VERSION, Store
 from coach_mcp.tools import SEARCH_QUERY_ERROR
 from garmin_payloads import (
-    GREEN_SNAPSHOT,
-    YELLOW_SNAPSHOT,
     activities_payload,
     activity,
-    garmin_data,
     yellow_data,
 )
 from history_helpers import (
@@ -100,9 +92,7 @@ async def test_healthz_reports_db_state(app, store, monkeypatch):
             "status": "ok",
             "db": "ok",
             "schema_version": SCHEMA_VERSION,
-            "scheduler": "off",
             "history": "off",
-            "inbound": "off",
         }
 
         def broken():
@@ -413,15 +403,6 @@ async def test_log_never_contains_arguments_or_stored_text(app, caplog, restore_
 # ---------------------------------------------------------- daily briefing
 
 PRAGUE = ZoneInfo("Europe/Prague")
-GARMIN_TOKEN = "garmin-backend-token-0123456789abcdef"
-
-
-def push_settings(settings: Settings, **overrides) -> Settings:
-    # The inbound part stays off here: these tests are about the scheduler, and a poller without an injected
-    # transport would call Telegram. The inbound lifecycle tests switch it on with a fake transport.
-    fields = {**settings.__dict__, "telegram_chat_id": "123456789", "telegram_inbound": False}
-    fields.update(overrides)
-    return Settings(**fields)
 
 
 def at_0630() -> datetime:
@@ -429,7 +410,7 @@ def at_0630() -> datetime:
 
 
 async def never_wake(_seconds: float) -> None:
-    """A scheduler sleep that never returns in time; it ends by raising, so a missing cancel is red, not a hang."""
+    """A background-job sleep that never returns in time; it ends by raising, so a missing cancel is red, not a hang."""
     await asyncio.sleep(5)
     raise StopLoop
 
@@ -442,16 +423,6 @@ async def wait_for(condition, seconds: float = 2.0) -> None:
 
 @pytest.mark.anyio
 async def test_daily_briefing_over_http(settings, store):
-    # the canonical alert rows of the YELLOW fixture (spec 4.3)
-    with sqlite3.connect(settings.db_path) as conn:
-        conn.executemany(
-            "INSERT INTO alert_state (key, value, evaluated_on, fired_on) VALUES (?, ?, ?, ?)",
-            [
-                ("resting_hr_elevated", 0, "2026-10-06", None),
-                ("acwr_out_of_range", 1, "2026-10-06", "2026-10-04"),
-                ("garmin_auth", 0, "2026-10-06", None),
-            ],
-        )
     garmin = FakeGarmin(yellow_data())
     app = create_app(settings, store, today=lambda: TODAY, garmin=garmin)
     async with running_client(app) as client:
@@ -462,19 +433,21 @@ async def test_daily_briefing_over_http(settings, store):
     assert briefing["missing"] == ["hrv", "body_battery"]
     assert briefing["criteria"]["readiness"] == {"level": "yellow", "score": 61}
     assert briefing["criteria"]["sleep"] == {"level": "yellow", "minutes": 375, "score": 70}
-    assert [(a["key"], a["holds"], a["new"]) for a in briefing["alerts"]] == [
-        ("hrv_below_baseline", None, False),
-        ("resting_hr_elevated", True, True),
-        ("acwr_out_of_range", True, False),
-        ("missed_workout", True, True),
-        ("missed_planned_session", False, False),
-        ("garmin_auth", False, False),
-        ("detraining", False, False),  # no goal: known false
-        ("load_spike", None, False),  # no Hevy coverage: unknown
+    assert briefing["alerts"] == [
+        {"key": "hrv_below_baseline", "holds": None},
+        {"key": "resting_hr_elevated", "holds": True},
+        {"key": "acwr_out_of_range", "holds": True},
+        {"key": "missed_workout", "holds": True},
+        {"key": "missed_planned_session", "holds": False},
+        {"key": "garmin_auth", "holds": False},
+        {"key": "detraining", "holds": False},  # no goal: known false
+        {"key": "load_spike", "holds": None},  # no Hevy coverage: unknown
     ]
     assert briefing["garmin_today"] == ["Lehký běh 40 min"]
-    assert list(briefing["push"]) == ["text"]
-    assert briefing["push"]["text"].split("\n")[0] == "\U0001f7e1 \u26a0\ufe0f YELLOW · morning briefing 7 Oct"  # English by default
+    assert "push" not in briefing
+    for line in ("Resting HR 58 bpm", "acute to chronic load ratio 1.62", "Intervaly 6×800 m"):
+        assert line in briefing["text"]  # every alert that holds is in the text
+    assert briefing["text"].split("\n")[0] == "\U0001f7e1 \u26a0\ufe0f YELLOW · morning briefing 7 Oct"  # English by default
     assert garmin.days == [TODAY]
 
 
@@ -482,25 +455,33 @@ async def test_daily_briefing_over_http(settings, store):
 async def test_daily_briefing_w45_load_alerts(settings, store):
     seed_w45(store)
     garmin = FakeGarmin(yellow_data())
-    expected = (await compose_briefing(store, garmin, W45_DAY, settings.language)).message.text
+    expected = (await compose_briefing(store, garmin, W45_DAY, settings.language)).text
     app = create_app(settings, store, today=lambda: W45_DAY, garmin=garmin)
     async with running_client(app) as client:
         briefing = payload(await call_tool(client, "get_daily_briefing", {}))
-    assert briefing["push"]["text"] == expected
+    assert briefing["text"] == expected
     assert all(line in expected for line in W45_LINES[settings.language])
-    alerts = {a["key"]: (a["holds"], a["new"]) for a in briefing["alerts"]}
-    assert alerts["detraining"] == (True, True) and alerts["load_spike"] == (True, True)
+    alerts = {a["key"]: a["holds"] for a in briefing["alerts"]}
+    assert alerts["detraining"] is True and alerts["load_spike"] is True
 
 
 @pytest.mark.anyio
 async def test_daily_briefing_changes_no_state(settings, store, db_path):
+    def dump() -> list[str]:
+        conn = sqlite3.connect(db_path)
+        try:
+            return list(conn.iterdump())
+        finally:
+            conn.close()
+
+    store.insert_goal({"title": "Keep me"})
+    before = dump()
     app = create_app(settings, store, today=lambda: TODAY, garmin=FakeGarmin(yellow_data()))
     async with running_client(app) as client:
-        await call_tool(client, "get_daily_briefing", {})
-        await call_tool(client, "get_daily_briefing", {}, id_=3)
-    with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT count(*) FROM briefing_runs").fetchone()[0] == 0
-        assert conn.execute("SELECT count(*) FROM alert_state").fetchone()[0] == 0
+        first = payload(await call_tool(client, "get_daily_briefing", {}))
+        second = payload(await call_tool(client, "get_daily_briefing", {}, id_=3))
+    assert first == second  # nothing is remembered between calls: the same alerts hold again
+    assert dump() == before
 
 
 @pytest.mark.anyio
@@ -514,114 +495,6 @@ async def test_daily_briefing_with_unreachable_garmin_is_still_a_result(settings
     briefing = payload(result)
     assert briefing["verdict"] == "yellow" and briefing["garmin"]["auth"] == "unreachable"
     assert briefing["missing"] == ["readiness", "hrv", "sleep", "body_battery"]
-
-
-@pytest.mark.anyio
-async def test_scheduler_off_without_push_config(settings, store):
-    garmin, push = FakeGarmin(garmin_data()), FakePush()
-    app = create_app(settings, store, today=lambda: TODAY, garmin=garmin, push=push, now=at_0630, sleep=never_wake)
-    async with running_client(app) as client:
-        assert (await client.get("/healthz")).json()["scheduler"] == "off"
-        await anyio.sleep(0.05)
-    assert garmin.calls == 0 and push.sent == []
-
-
-@pytest.mark.anyio
-async def test_scheduler_on_sends_from_lifespan(settings, store, caplog):
-    caplog.set_level(logging.DEBUG)
-    garmin, push = FakeGarmin(garmin_data()), FakePush()
-    app = create_app(push_settings(settings), store, garmin=garmin, push=push, now=at_0630, sleep=never_wake)
-    async with running_client(app) as client:
-        await wait_for(lambda: len(push.sent) == 1)
-        assert (await client.get("/healthz")).json()["scheduler"] == "on"
-    await anyio.sleep(0.05)  # let the task's done-callback run
-    # a normal shutdown is a cancellation, not a "stopped" scheduler, and the callback raised nothing
-    assert "briefing status=stopped" not in caplog.text and "Exception in callback" not in caplog.text
-    assert garmin.days == [TODAY]
-    assert push.sent[0][1].title == "\U0001f7e2 GREEN · morning briefing 7 Oct"
-    assert store.briefing_sent(TODAY)
-
-
-@pytest.mark.anyio
-async def test_scheduler_that_dies_is_reported_stopped(settings, store, caplog):
-    caplog.set_level(logging.DEBUG)
-    before_start = datetime(2026, 10, 7, 5, 0, tzinfo=PRAGUE)
-
-    async def dying_sleep(_seconds: float) -> None:
-        raise RuntimeError("boom")  # outside run()'s try: the scheduler task dies
-
-    app = create_app(
-        push_settings(settings), store, garmin=FakeGarmin(garmin_data()), push=FakePush(),
-        now=lambda: before_start, sleep=dying_sleep,
-    )
-    with anyio.fail_after(10):
-        async with running_client(app) as client:
-            await wait_for(lambda: "briefing status=stopped kind=RuntimeError" in caplog.text)
-            body = (await client.get("/healthz")).json()
-            assert body["scheduler"] == "stopped" and body["status"] == "ok"
-            assert (await client.get("/healthz")).status_code == 200
-            left_at = time.monotonic()
-        assert time.monotonic() - left_at < 2  # the dead task is not awaited again on shutdown
-    assert "boom" not in caplog.text
-
-
-@pytest.mark.anyio
-async def test_lifespan_exit_cancels_a_running_fetch(settings, store):
-    class HangingGarmin:
-        def __init__(self) -> None:
-            self.started = asyncio.Event()
-
-        async def fetch(self, day):
-            self.started.set()
-            await asyncio.sleep(5)
-            raise AssertionError("fetch was not cancelled")
-
-    garmin, push = HangingGarmin(), FakePush()
-    app = create_app(push_settings(settings), store, garmin=garmin, push=push, now=at_0630, sleep=never_wake)
-    with anyio.fail_after(10):
-        async with running_client(app):
-            await asyncio.wait_for(garmin.started.wait(), 2)
-            left_at = time.monotonic()
-        # a swallowed cancellation would keep the shutdown waiting for the scheduler task
-        assert time.monotonic() - left_at < 2
-    assert push.sent == []
-
-
-@pytest.mark.anyio
-async def test_lifespan_exit_cancels_a_fetch_hanging_inside_the_sdk_client(settings, store, tmp_path):
-    token_file = tmp_path / "garmin_readonly_token"
-    token_file.write_text(GARMIN_TOKEN, encoding="utf-8")
-    fake, calls = fake_garmin_app(GARMIN_TOKEN, hang=frozenset({"get_recovery_snapshot"}))
-    config = push_settings(settings, garmin_token_file=token_file)
-    reader = GarminReader(config, transport=httpx2.ASGITransport(app=fake))
-    push = FakePush()
-    app = create_app(config, store, garmin=reader, push=push, now=at_0630, sleep=never_wake)
-    with anyio.fail_after(10):
-        async with fake_garmin_running(fake):
-            async with running_client(app):
-                await wait_for(lambda: [name for name, _ in calls] == ["get_device_status", "get_recovery_snapshot"])
-                left_at = time.monotonic()
-            assert time.monotonic() - left_at < 2
-    assert push.sent == []
-
-
-@pytest.mark.anyio
-async def test_push_and_tool_report_the_same_briefing(settings, store):
-    # HRV is present, so the scheduler sends at 06:30 instead of waiting for the watch to sync.
-    snapshot = {**YELLOW_SNAPSHOT, "hrv": GREEN_SNAPSHOT["hrv"]}
-    garmin, push = FakeGarmin(yellow_data(snapshot=snapshot)), FakePush()
-    app = create_app(push_settings(settings), store, garmin=garmin, push=push, now=at_0630, sleep=never_wake)
-    async with running_client(app) as client:
-        await wait_for(lambda: len(push.sent) == 1 and store.briefing_sent(TODAY))
-        tool = payload(await call_tool(client, "get_daily_briefing", {}))
-    (_, sent), = push.sent
-    assert tool["push"] == {"text": sent.text}
-    assert tool["verdict"] == "yellow"
-    assert [a["key"] for a in tool["alerts"] if a["new"]] == ["resting_hr_elevated", "acwr_out_of_range", "missed_workout"]
-    for text in ("Resting HR 58 bpm", "acute to chronic load ratio 1.62", "Intervaly 6×800 m"):
-        assert text in sent.text
-    # the alert state the push wrote keeps the already announced alerts "new" for the day
-    assert store.alert_states()["acwr_out_of_range"]["fired_on"] == "2026-10-07"
 
 
 # ------------------------------------------------------------ stored history
@@ -1035,100 +908,3 @@ async def test_weather_log_has_no_coordinates(settings, store, caplog, restore_l
     assert "weather status=error reason=unreachable" in caplog.text
     for secret in ("48.21", "16.37", "48.2082", "47.07", "15.44"):
         assert secret not in caplog.text, secret
-
-
-# ---------------------------------------------------------- two-way Telegram
-
-INBOUND_BOT_ID = "111111111"
-INBOUND_TOKEN = f"{INBOUND_BOT_ID}:AAfake-token-fake-token-fake-token-1"
-
-
-def inbound_app(settings, store, tmp_path, telegram, **overrides):
-    """An app with push and the inbound part on; Telegram is the fake, in both directions."""
-    token_file = tmp_path / "telegram_bot_token"
-    token_file.write_text(INBOUND_TOKEN + "\n", encoding="utf-8")
-    inbound_sleep = overrides.pop("inbound_sleep", never_wake)
-    cfg = push_settings(settings, **{"telegram_inbound": True, "telegram_token_file": token_file, **overrides})
-    return create_app(
-        cfg, store, garmin=FakeGarmin(garmin_data()), push=FakePush(), now=at_0630, sleep=never_wake,
-        replies=TelegramPush(cfg, transport=telegram.transport()), inbound_transport=telegram.transport(),
-        inbound_sleep=inbound_sleep,
-    )
-
-
-def owner_update(update_id: int, text: str) -> dict:
-    sender = {"id": 123456789, "is_bot": False}
-    chat = {"id": 123456789, "type": "private"}
-    return {"update_id": update_id, "message": {"from": sender, "chat": chat, "date": int(at_0630().timestamp()), "text": text}}
-
-
-@pytest.mark.anyio
-async def test_inbound_on_handles_a_message_from_lifespan_and_the_coach_sees_the_note(
-    settings, store, tmp_path, caplog, restore_logging
-):
-    configure_logging("DEBUG")
-    caplog.set_level(logging.DEBUG)
-    store.advance_inbound(INBOUND_BOT_ID, None, at_0630())  # past the first-start drain
-    telegram = FakeTelegram([owner_update(5, "z telefonu")], hang=True)
-    app = inbound_app(settings, store, tmp_path, telegram)
-    with anyio.fail_after(10):
-        async with running_client(app) as client:
-            await wait_for(lambda: telegram.texts == ["Note saved (7 Oct)."])
-            await wait_for(lambda: len(telegram.polls) == 2)  # the next long poll is pending
-            assert telegram.polls[1]["offset"] == 6 and telegram.polls[1]["timeout"] == 50
-            assert (await client.get("/healthz")).json()["inbound"] == "on"
-            context = payload(await call_tool(client, "get_coach_context", {}))
-            assert [(n["date"], n["text"]) for n in context["notes"]] == [("2026-10-07", "z telefonu")]
-            left_at = time.monotonic()
-        assert time.monotonic() - left_at < 2  # the pending long poll is cancelled, not waited for
-    await anyio.sleep(0.05)  # let the task's done-callback run
-    assert "inbound status=on" in caplog.text
-    assert "inbound status=stopped" not in caplog.text and "Exception in callback" not in caplog.text
-    for forbidden in ("z telefonu", INBOUND_TOKEN, "api.telegram.org"):
-        assert forbidden not in caplog.text, forbidden
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("overrides", "reason_logged"),
-    [({"telegram_inbound": False}, False), ({"telegram_chat_id": "-100123456789"}, True)],
-)
-async def test_inbound_off_by_the_switch_or_for_a_group_chat(settings, store, tmp_path, caplog, overrides, reason_logged):
-    caplog.set_level(logging.DEBUG)
-    telegram = FakeTelegram([owner_update(5, "nikdo necte")])
-    app = inbound_app(settings, store, tmp_path, telegram, **overrides)
-    async with running_client(app) as client:
-        body = (await client.get("/healthz")).json()
-        assert body["inbound"] == "off" and body["scheduler"] == "on"
-        await anyio.sleep(0.05)
-    assert telegram.polls == [] and telegram.sent == [] and store.inbound_state() is None
-    assert ("inbound status=off reason=group_chat" in caplog.text) is reason_logged
-
-
-@pytest.mark.anyio
-async def test_inbound_off_without_push_logs_no_reason(settings, store, caplog):
-    caplog.set_level(logging.DEBUG)
-    app = create_app(settings, store, today=lambda: TODAY)
-    async with running_client(app) as client:
-        assert (await client.get("/healthz")).json()["inbound"] == "off"
-    assert "inbound status=off" not in caplog.text
-
-
-@pytest.mark.anyio
-async def test_inbound_that_dies_is_reported_stopped(settings, store, tmp_path, caplog, restore_logging):
-    configure_logging("DEBUG")
-    caplog.set_level(logging.DEBUG)
-    store.advance_inbound(INBOUND_BOT_ID, None, at_0630())
-
-    async def dying_sleep(_seconds: float) -> None:
-        raise RuntimeError("boom")  # outside run()'s try: the inbound task dies
-
-    app = inbound_app(settings, store, tmp_path, FakeTelegram(), inbound_sleep=dying_sleep)
-    with anyio.fail_after(10):
-        async with running_client(app) as client:
-            await wait_for(lambda: "inbound status=stopped kind=RuntimeError" in caplog.text)
-            body = (await client.get("/healthz")).json()
-            assert body["inbound"] == "stopped" and body["status"] == "ok" and body["scheduler"] == "on"
-            left_at = time.monotonic()
-        assert time.monotonic() - left_at < 2  # the dead task is not awaited again on shutdown
-    assert "boom" not in caplog.text

@@ -3,7 +3,7 @@
 # repo in a temporary directory with copies of scripts/lib.sh and scripts/healthcheck.sh and runs the script
 # there under `env -i`, with stub `docker` and `curl` that answer from files and never call the real binaries,
 # and argv-logging shims for the tools the script uses. No Docker, no network, no access to ./secrets or .env,
-# no real Telegram call.
+# no real ntfy call: the topic URL and the token are fakes.
 #
 #   scripts/test-healthcheck.sh
 set -euo pipefail
@@ -14,8 +14,9 @@ trap 'rm -rf "$WORK"' EXIT
 FAILED=0
 REPO="$WORK/repo"
 ARGV_LOG="$WORK/argv.log"
-TOKEN='987654321:AAharness-token-harness-token-0001'
-CHAT=123456789
+URL='https://ntfy.example.test/fake-topic'
+TOKEN='tk_fake_token_000'
+TITLE='fitness-coach-mcp healthcheck'
 
 WARN=$'\xe2\x9a\xa0\xef\xb8\x8f'
 CHECK=$'\xe2\x9c\x85'
@@ -24,14 +25,13 @@ ARROW=$'\xe2\x86\x92'
 ELLIPSIS=$'\xe2\x80\xa6'
 T_NOTRUN='coach-mcp: not running'
 T_DB="coach: database unavailable $ARROW docker compose logs coach-mcp"
-T_SCHED="coach: morning briefing scheduler stopped $ARROW docker compose logs coach-mcp and docker compose restart coach-mcp"
+T_GARMIN="garmin: tokens missing or expired $ARROW scripts/garmin-login.sh"
 T_HIST="coach: nightly history stopped $ARROW docker compose logs coach-mcp and docker compose restart coach-mcp"
-T_INB="coach: two-way Telegram stopped $ARROW docker compose logs coach-mcp and docker compose restart coach-mcp"
 TRY_AGAIN='The next run with --notify tries again.'
-R1='COACH_TELEGRAM_CHAT_ID is not set in .env (scripts/setup-secrets.sh telegram-chat-id shows it)'
-R2='COACH_TELEGRAM_CHAT_ID in .env is not a numeric Telegram chat id'
-R3="secrets/telegram_bot_token is missing or not readable for $(id -un)"
-R4='secrets/telegram_bot_token does not hold a bot token (scripts/setup-secrets.sh telegram-token)'
+R1='HEALTHCHECK_NTFY_URL is not set in .env (the ntfy topic URL, for example https://ntfy.sh/<topic>)'
+R2='HEALTHCHECK_NTFY_URL in .env is not an ntfy topic URL (http(s)://host/topic, no query, no spaces)'
+R3="secrets/ntfy_token is not readable for $(id -un)"
+R4='secrets/ntfy_token does not hold an access token (scripts/setup-secrets.sh ntfy-token, or delete the file for a topic without a token)'
 R5='another healthcheck.sh --notify run is in progress'
 
 check() {
@@ -90,9 +90,7 @@ case "$svc" in
     [[ "$1 $2" == "python -c" ]] || unexpected "compose exec coach-mcp $*"
     code="$3"
     if [[ "$code" == *"get('db')"* ]]; then [[ ! -f "$FAKE/coach_db_bad" ]]; exit $?
-    elif [[ "$code" == *"'scheduler'"* ]]; then if [[ -f "$FAKE/scheduler" ]]; then cat "$FAKE/scheduler"; else echo on; fi; exit 0
     elif [[ "$code" == *"'history'"* ]]; then if [[ -f "$FAKE/history" ]]; then cat "$FAKE/history"; else echo on; fi; exit 0
-    elif [[ "$code" == *"'inbound'"* ]]; then if [[ -f "$FAKE/inbound" ]]; then cat "$FAKE/inbound"; else echo on; fi; exit 0
     else unexpected "compose exec coach-mcp python -c <code>"; fi ;;
   *) unexpected "compose exec $svc $*" ;;
 esac
@@ -117,12 +115,14 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   esac
 done
 if (( kcfg )); then
-  cat >> "$FAKE/tg_config.log"
-  n=$(( $(ls "$FAKE"/sent.*.json 2>/dev/null | wc -l) + 1 ))
-  [[ -z "$data" ]] || cp "$data" "$FAKE/sent.$n.json"
-  code=200; [[ ! -f "$FAKE/tg_code" ]] || code="$(cat "$FAKE/tg_code")"
+  # The ntfy publish: the config (topic URL, Authorization header) arrives on stdin, the text in a file.
+  n=$(( $(ls "$FAKE"/sent.*.txt 2>/dev/null | wc -l) + 1 ))
+  cat > "$FAKE/cfg.$n"
+  [[ -n "$data" && "$out" == /dev/null && -z "$url" ]] || { printf 'UNEXPECTED curl %s\n' "$*" >> "$UNEXPECTED_LOG"; exit 99; }
+  cp "$data" "$FAKE/sent.$n.txt"
+  printf '%s\n' "$*" > "$FAKE/args.$n"
+  code=200; [[ ! -f "$FAKE/ntfy_code" ]] || code="$(cat "$FAKE/ntfy_code")"
   if [[ "$code" == 000 ]]; then printf 000; exit 7; fi
-  if [[ -f "$FAKE/tg_reply" ]]; then cp "$FAKE/tg_reply" "$out"; else printf '{"ok":true,"result":{"message_id":1}}' > "$out"; fi
   printf '%s' "$code"; exit 0
 fi
 if (( hstdin )); then
@@ -170,13 +170,15 @@ cp "$SRC/scripts/lib.sh" "$SRC/scripts/healthcheck.sh" "$REPO/scripts/"
 printf '[[clients]]\nclient_id = "local-test"\nredirect_uris = []\n' > "$REPO/gateway/config.toml"
 printf 'k\n' > "$REPO/secrets/hevy_api_key"
 
-CHAT_LINE="COACH_TELEGRAM_CHAT_ID=$CHAT"
+# URL_LINE is the .env line of the topic URL ("" = not configured); .env is a shell file, hence the quotes.
+URL_LINE="HEALTHCHECK_NTFY_URL='$URL'"
 write_env() {
   { echo 'PUBLIC_BASE_URL=https://fitness-mcp.example.ts.net'
-    [[ -z "$CHAT_LINE" ]] || echo "$CHAT_LINE"
+    [[ -z "$URL_LINE" ]] || echo "$URL_LINE"
     for line in "$@"; do echo "$line"; done; } > "$REPO/.env"
 }
-write_token() { printf '%s' "$1" > "$REPO/secrets/telegram_bot_token"; }
+write_token() { printf '%s' "$1" > "$REPO/secrets/ntfy_token"; }
+no_token() { rm -f "$REPO/secrets/ntfy_token"; }
 
 # begin NAME: a fresh case with its own fake answers and state directory, default .env and token.
 begin() {
@@ -185,22 +187,22 @@ begin() {
   STATE="$CASE/state"
   mkdir -p "$FAKE" "$STATE"
   SF="$STATE/fitness-coach-mcp/healthcheck-notify.state"
-  CHAT_LINE="COACH_TELEGRAM_CHAT_ID=$CHAT"
+  URL_LINE="HEALTHCHECK_NTFY_URL='$URL'"
   write_env
   write_token "$TOKEN"$'\n'
 }
 fake_reset() {
   local f
-  for f in down ts_bad funnel_off garmin_bad coach_db_bad scheduler history inbound meta_bad challenge_bad dns_bad \
-           disc_bad authz_bad hevy_bad tg_code tg_reply health-ts health-gateway health-hevy-mcp \
+  for f in down ts_bad funnel_off garmin_bad coach_db_bad history meta_bad challenge_bad dns_bad \
+           disc_bad authz_bad hevy_bad ntfy_code health-ts health-gateway health-hevy-mcp \
            health-garmin-mcp health-coach-mcp ts_json direct_8080 direct_9002; do
     rm -f "$FAKE/$f"
   done
 }
 fake() { printf '%s\n' "${2:-x}" > "$FAKE/$1"; }
-reqs() { find "$FAKE" -name 'sent.*.json' | wc -l; }
+reqs() { find "$FAKE" -name 'sent.*.txt' | wc -l; }
 
-# run_hc ARGS...: one run of the script under a clean environment; sets RC, NREQ, LAST_JSON and the files
+# run_hc ARGS...: one run of the script under a clean environment; sets RC, NREQ, LAST_N and the files
 # $WORK/out and $WORK/err.
 run_hc() {
   local before
@@ -212,9 +214,14 @@ run_hc() {
   NREQ=$(( $(reqs) - before ))
   cat "$WORK/out" >> "$WORK/all.out"
   cat "$WORK/err" >> "$WORK/all.err"
-  LAST_JSON="$FAKE/sent.$(reqs).json"
+  LAST_N="$(reqs)"
 }
-sent_text() { jq -j .text "$LAST_JSON"; }
+# The last request: its text, its curl config (stdin) and its command line.
+sent_text() { cat "$FAKE/sent.$LAST_N.txt"; }
+sent_cfg() { cat "$FAKE/cfg.$LAST_N"; }
+sent_args() { cat "$FAKE/args.$LAST_N"; }
+CFG_AUTH="url = \"$URL\"${NL}header = \"Authorization: Bearer $TOKEN\""
+CFG_ANON="url = \"$URL\""
 state_keys() { cut -f1 "$SF" | paste -sd, -; }
 state_text() { grep -F "$1"$'\t' "$SF" | cut -f2; }
 out_has() { grep -qxF -- "$1" "$WORK/out"; }
@@ -246,7 +253,12 @@ down_coach
 run_hc --quiet --notify
 check "exit 1, one request" '[[ $RC == 1 && $NREQ == 1 ]]'
 check "text" '[[ "$(sent_text)" == "$WARN fitness-coach-mcp: 2 problems${NL}New:${NL}- $T_NOTRUN${NL}- $T_DB" ]]'
-check "chat id is a JSON integer" 'grep -q "\"chat_id\": $CHAT, " "$LAST_JSON"'
+check "the text is sent as it is, without a trailing newline" '[[ "$(tail -c1 "$FAKE/sent.$LAST_N.txt")" != "" && "$(sent_text | wc -l | tr -d " ")" == 3 ]]'
+check "curl config on stdin: the topic URL and the Bearer token, nothing else" '[[ "$(sent_cfg)" == "$CFG_AUTH" ]]'
+check "command line: the title, plain text, the body from a file, the config from stdin" \
+  '[[ "$(sent_args)" == *"-H Title: $TITLE "* && "$(sent_args)" == *"-H Content-Type: text/plain; charset=utf-8 "* && "$(sent_args)" == *"--data-binary @"*"/body.txt -K -" ]]'
+check "command line: no URL and no token" '[[ "$(sent_args)" != *://* && "$(sent_args)" != *ntfy* && "$(sent_args)" != *"$TOKEN"* && "$(sent_args)" != *Authorization* ]]'
+check "neither the URL nor the token in stdout or stderr" '! grep -qF -e "$URL" -e fake-topic -e ntfy.example.test -e "$TOKEN" "$WORK/out" "$WORK/err"'
 check "stdout has both problem lines and the count" 'out_has "✘ $T_NOTRUN" && out_has "✘ $T_DB" && out_has "✘ Problems: 2"'
 check "nothing else on stderr" '[[ ! -s "$WORK/err" ]]'
 check "state keys" '[[ "$(state_keys)" == "container-coach-mcp,coach-db" ]]'
@@ -264,43 +276,43 @@ check "exit 1, no request" '[[ $RC == 1 && $NREQ == 0 ]]'
 check "the stored text is the current one" '[[ "$(state_text container-coach-mcp)" == "coach-mcp: running/unhealthy" ]]'
 check "keys unchanged" '[[ "$(state_keys)" == "container-coach-mcp,coach-db" ]]'
 
-echo "[H5: a stopped scheduler is a problem of its own]"
+echo "[H5: a stopped history is a problem of its own]"
 fake_reset
-fake scheduler stopped
-run_hc --quiet --notify
-check "exit 1, one request" '[[ $RC == 1 && $NREQ == 1 ]]'
-check "text with New and Resolved, singular header" '[[ "$(sent_text)" == "$WARN fitness-coach-mcp: 1 problem${NL}New:${NL}- $T_SCHED${NL}Resolved:${NL}- coach-mcp: running/unhealthy${NL}- $T_DB" ]]'
-check "state key" '[[ "$(state_keys)" == "coach-briefing" ]]'
-
-echo "[H6: a stopped history is added]"
 fake history stopped
 run_hc --quiet --notify
 check "exit 1, one request" '[[ $RC == 1 && $NREQ == 1 ]]'
-check "text with New and Still" '[[ "$(sent_text)" == "$WARN fitness-coach-mcp: 2 problems${NL}New:${NL}- $T_HIST${NL}Still:${NL}- $T_SCHED" ]]'
-check "state keys" '[[ "$(state_keys)" == "coach-briefing,coach-history" ]]'
+check "text with New and Resolved, singular header" '[[ "$(sent_text)" == "$WARN fitness-coach-mcp: 1 problem${NL}New:${NL}- $T_HIST${NL}Resolved:${NL}- coach-mcp: running/unhealthy${NL}- $T_DB" ]]'
+check "state key" '[[ "$(state_keys)" == "coach-history" ]]'
+
+echo "[H6: expired Garmin tokens are added]"
+fake garmin_bad
+run_hc --quiet --notify
+check "exit 1, one request" '[[ $RC == 1 && $NREQ == 1 ]]'
+check "text with New and Still" '[[ "$(sent_text)" == "$WARN fitness-coach-mcp: 2 problems${NL}New:${NL}- $T_GARMIN${NL}Still:${NL}- $T_HIST" ]]'
+check "state keys" '[[ "$(state_keys)" == "garmin-tokens,coach-history" ]]'
 
 echo "[H7: all checks pass again, once]"
 fake_reset
 run_hc --quiet --notify
 check "exit 0, one request" '[[ $RC == 0 && $NREQ == 1 ]]'
-check "recovery text" '[[ "$(sent_text)" == "$CHECK fitness-coach-mcp: all checks pass again${NL}Resolved:${NL}- $T_SCHED${NL}- $T_HIST" ]]'
+check "recovery text" '[[ "$(sent_text)" == "$CHECK fitness-coach-mcp: all checks pass again${NL}Resolved:${NL}- $T_GARMIN${NL}- $T_HIST" ]]'
 check "state is empty" '[[ -f "$SF" && ! -s "$SF" ]]'
 
 echo "[H8: healthy again sends nothing]"
 run_hc --quiet --notify
 check "exit 0, no request" '[[ $RC == 0 && $NREQ == 0 ]]'
 
-# --- H9, H10: a message Telegram did not accept ---------------------------------------------------------------
+# --- H9, H10: a message ntfy did not accept ------------------------------------------------------------------
 echo "[H9: a rejected message leaves the state, the next run sends again]"
 begin h9
 down_coach
-fake tg_code 400
-printf '{"ok":false,"error_code":400}' > "$FAKE/tg_reply"
+fake ntfy_code 400
 run_hc --quiet --notify
 check "exit 1, one request" '[[ $RC == 1 && $NREQ == 1 ]]'
-check "stderr: failure, problems" 'notify_failed_with "Telegram did not accept the message (HTTP 400)" && err_has "Current problems:" && err_has "  - $T_NOTRUN" && err_has "  - $T_DB"'
+check "stderr: failure, problems" 'notify_failed_with "ntfy did not accept the message (HTTP 400)" && err_has "Current problems:" && err_has "  - $T_NOTRUN" && err_has "  - $T_DB"'
 check "stdout still has the problems" 'out_has "✘ $T_NOTRUN"'
 check "no state and no .new file" '[[ ! -e "$SF" && ! -e "$SF.new" ]]'
+check "neither the URL nor the token in the failure output" '! grep -qF -e "$URL" -e fake-topic -e ntfy.example.test -e "$TOKEN" "$WORK/out" "$WORK/err"'
 fake_reset
 down_coach
 run_hc --quiet --notify
@@ -309,106 +321,118 @@ check "state written" '[[ "$(state_keys)" == "container-coach-mcp,coach-db" ]]'
 run_hc --quiet --notify
 check "then nothing" '[[ $NREQ == 0 ]]'
 
-echo "[H10: only HTTP 200 with ok true counts as sent]"
-rows=("200|{\"ok\":false}|200" "200|{\"ok\":\"yes\"}|200" "200|not json|200" "000||000" "400|{\"ok\":true}|400")
-i=0
-for row in "${rows[@]}"; do
-  i=$((i + 1))
-  IFS='|' read -r code reply shown <<<"$row"
-  begin "h10-$i"
+echo "[H10: only HTTP 2xx counts as sent]"
+for code in 000 199 301 400 401 403 404 429 500 2000; do
+  begin "h10-$code"
   down_coach
-  fake tg_code "$code"
-  [[ -z "$reply" ]] || printf '%s' "$reply" > "$FAKE/tg_reply"
+  fake ntfy_code "$code"
   run_hc --quiet --notify
-  check "row $i ($code, ${reply:-no answer}): R6 with the code, exit 1, state untouched" \
-    '[[ $RC == 1 && $NREQ == 1 ]] && notify_failed_with "Telegram did not accept the message (HTTP $shown)" && [[ ! -e "$SF" && ! -e "$SF.new" ]]'
+  check "HTTP $code$([[ $code != 000 ]] || echo ' (no answer)'): failure with the code, exit 1, state untouched" \
+    '[[ $RC == 1 && $NREQ == 1 ]] && notify_failed_with "ntfy did not accept the message (HTTP $code)" && err_has "  - $T_NOTRUN" && [[ ! -e "$SF" && ! -e "$SF.new" ]]'
 done
-begin h10-ok
-down_coach
-printf '{"ok":true,"result":{"message_id":9}}' > "$FAKE/tg_reply"
-run_hc --quiet --notify
-check "200 with ok true and more fields is accepted" '[[ $RC == 1 && $NREQ == 1 && -s "$SF" ]] && nofail_msg'
+for code in 200 202 204 299; do
+  begin "h10-$code"
+  down_coach
+  fake ntfy_code "$code"
+  run_hc --quiet --notify
+  check "HTTP $code is accepted" '[[ $RC == 1 && $NREQ == 1 && -s "$SF" ]] && nofail_msg'
+done
 
 # --- H11..H16: configuration and failure paths -----------------------------------------------------------------
 echo "[H11: validation runs although nothing would be sent]"
 begin h11
-CHAT_LINE=""; write_env
+URL_LINE=""; write_env
 run_hc --quiet --notify
-check "healthy, no chat id: exit 1, no request, R1 only" '[[ $RC == 1 && $NREQ == 0 && ! -s "$WORK/out" ]] && notify_failed_with "$R1" && [[ "$(lines_of "$WORK/err")" == 1 ]]'
+check "healthy, no topic URL: exit 1, no request, R1 only" '[[ $RC == 1 && $NREQ == 0 && ! -s "$WORK/out" ]] && notify_failed_with "$R1" && [[ "$(lines_of "$WORK/err")" == 1 ]]'
 check "no state directory created" '[[ ! -e "$STATE/fitness-coach-mcp" ]]'
 
 echo "[H12: problems are repeated on stderr]"
 begin h12
-CHAT_LINE=""; write_env
+URL_LINE=""; write_env
 down_coach
 run_hc --quiet --notify
 check "exit 1, no request" '[[ $RC == 1 && $NREQ == 0 ]]'
 check "stdout has the problems" 'out_has "✘ $T_NOTRUN" && out_has "✘ $T_DB"'
 check "stderr: R1, Current problems, both lines" '[[ "$(cat "$WORK/err")" == "Notify failed: $R1. $TRY_AGAIN${NL}Current problems:${NL}  - $T_NOTRUN${NL}  - $T_DB" ]]'
 
-echo "[H13: chat id shapes, boundaries and order]"
-chat_row() {   # chat_row NAME CHAT -> runs with coach down on a fresh state
-  begin "$1"; CHAT_LINE="COACH_TELEGRAM_CHAT_ID=$2"; write_env; down_coach; run_hc --quiet --notify
+echo "[H13: topic URL shapes and order]"
+url_row() {   # url_row NAME VALUE -> runs with coach down on a fresh state; VALUE holds no single quote
+  begin "$1"; URL_LINE="HEALTHCHECK_NTFY_URL='$2'"; write_env; down_coach; run_hc --quiet --notify
 }
-chat_row h13-a 12ab
-check "12ab: R2, no request" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R2"'
-chat_row h13-b 0123
-check "0123: R2" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R2"'
-chat_row h13-c -0
-check "-0: R2" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R2"'
-chat_row h13-d -1001234567890
-check "a negative group id is sent as a JSON integer" '[[ $RC == 1 && $NREQ == 1 ]] && grep -q "\"chat_id\": -1001234567890, " "$LAST_JSON"'
-chat_row h13-e 12345678901234567890
-check "20 digits are accepted" '[[ $NREQ == 1 ]] && grep -q "\"chat_id\": 12345678901234567890, " "$LAST_JSON"'
-chat_row h13-f -12345678901234567890
-check "minus and 20 digits are accepted" '[[ $NREQ == 1 ]] && grep -q "\"chat_id\": -12345678901234567890, " "$LAST_JSON"'
-chat_row h13-g 123456789012345678901
-check "21 digits are rejected" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R2"'
-begin h13-h; CHAT_LINE="COACH_TELEGRAM_CHAT_ID=12ab"; write_env; rm -f "$REPO/secrets/telegram_bot_token"; down_coach
+# Every refused value carries the marker "badurl": the failure line must not echo any part of it.
+i=0
+for bad in 'badurl.example.test/fake-topic' 'ftp://badurl.example.test/fake-topic' 'https://badurl.example.test' \
+           'https://badurl.example.test/' 'https:///badurl-topic' 'https://badurl.example.test/fake-topic/' \
+           'https://badurl.example.test/fake-topic?auth=x' 'https://badurl.example.test/fake-topic#x' \
+           'https://badurl.example.test/fake topic' ' https://badurl.example.test/fake-topic' \
+           'https://user:badurl@ntfy.example.test/fake-topic' 'https://badurl.example.test/fake"topic' \
+           'https://badurl.example.test/fake\topic' 'https://badurl.example.test:port/fake-topic' \
+           'HTTPS://badurl.example.test/fake-topic' "https://badurl.example.test/fake${NL}topic"; do
+  i=$((i + 1))
+  url_row "h13-bad-$i" "$bad"
+  check "bad URL $i: R2 only, with the problems, no request, the value not echoed" \
+    '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R2" && err_has "  - $T_NOTRUN" && [[ "$(lines_of "$WORK/err")" == 4 ]] && ! grep -qF -e badurl -e fake-topic "$WORK/out" "$WORK/err"'
+done
+i=0
+for good in 'http://ntfy.example.test/fake-topic' 'https://ntfy.example.test:8443/fake-topic' \
+            'https://ntfy.example.test/prefix/fake-topic' 'http://localhost:2586/fake_topic.1' 'https://192.0.2.10/fake-topic'; do
+  i=$((i + 1))
+  url_row "h13-good-$i" "$good"
+  check "good URL $i is sent to exactly that URL" '[[ $RC == 1 && $NREQ == 1 ]] && nofail_msg && [[ "$(sent_cfg | head -n1)" == "url = \"$good\"" ]]'
+done
+begin h13-order; URL_LINE="HEALTHCHECK_NTFY_URL='badurl'"; write_env; write_token 'bad token'; down_coach
 run_hc --quiet --notify
-check "chat id is checked before the token file (R2, not R3)" '[[ $NREQ == 0 ]] && notify_failed_with "$R2"'
+check "the URL is checked before the token file (R2, not R4)" '[[ $NREQ == 0 ]] && notify_failed_with "$R2"'
 
-echo "[H14: token shapes, boundaries and order]"
+echo "[H14: the optional token file]"
 token_row() {   # token_row NAME CONTENT
   begin "$1"; write_token "$2"; down_coach; run_hc --quiet --notify
 }
-begin h14-a; rm -f "$REPO/secrets/telegram_bot_token"; down_coach; run_hc --quiet --notify
-check "missing file: R3" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R3"'
+begin h14-a; no_token; down_coach; run_hc --quiet --notify
+check "missing file: sent without an Authorization header" '[[ $RC == 1 && $NREQ == 1 ]] && nofail_msg && [[ "$(sent_cfg)" == "$CFG_ANON" ]] && ! grep -qi -e authorization -e bearer "$FAKE/cfg.$LAST_N" "$FAKE/args.$LAST_N"'
+check "missing file: the same text and title" '[[ "$(sent_text)" == "$WARN fitness-coach-mcp: 2 problems${NL}New:${NL}- $T_NOTRUN${NL}- $T_DB" && "$(sent_args)" == *"-H Title: $TITLE "* ]]'
+begin h14-present; down_coach; run_hc --quiet --notify
+check "present token: sent as Authorization: Bearer" '[[ $RC == 1 && $NREQ == 1 ]] && nofail_msg && [[ "$(sent_cfg)" == "$CFG_AUTH" ]]'
 if [[ "$(id -u)" == 0 ]]; then
   echo "  skip unreadable token file: running as root"
 else
-  begin h14-unreadable; down_coach; chmod 000 "$REPO/secrets/telegram_bot_token"
+  begin h14-unreadable; down_coach; chmod 000 "$REPO/secrets/ntfy_token"
   run_hc --quiet --notify
-  chmod 600 "$REPO/secrets/telegram_bot_token"
+  chmod 600 "$REPO/secrets/ntfy_token"
   check "unreadable token file: R3, the problems on stderr, no request, no raw shell error" \
     '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R3" && err_has "Current problems:" && err_has "  - $T_NOTRUN" && err_has "  - $T_DB" && ! grep -q "Permission denied" "$WORK/err" && out_has "✘ $T_NOTRUN"'
 fi
-token_row h14-b ''
-check "empty file: R4" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R4"'
-token_row h14-c 'garbage-token'
-check "garbage: R4" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R4"'
-token_row h14-d '123:short'
-check "123:short: R4" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R4"'
-check "the token never appears in the output" '! grep -rqF -e garbage-token -e 123:short "$WORK/out" "$WORK/err"'
-token_row h14-e "1:$(printf 'H%.0s' $(seq 1 30))"
-check "30 characters after the colon are accepted" '[[ $NREQ == 1 ]] && nofail_msg'
-token_row h14-f "1:$(printf 'H%.0s' $(seq 1 29))"
-check "29 characters are rejected" '[[ $NREQ == 0 ]] && notify_failed_with "$R4"'
-token_row h14-g "12345678901234567890:$(printf 'H%.0s' $(seq 1 64))"
-check "20 digits and 64 characters are accepted" '[[ $NREQ == 1 ]] && nofail_msg'
-token_row h14-h "12345678901234567890:$(printf 'H%.0s' $(seq 1 65))"
-check "65 characters are rejected" '[[ $NREQ == 0 ]] && notify_failed_with "$R4"'
-token_row h14-i "123456789012345678901:$(printf 'H%.0s' $(seq 1 40))"
-check "21 digits are rejected" '[[ $NREQ == 0 ]] && notify_failed_with "$R4"'
+begin h14-dir; no_token; mkdir "$REPO/secrets/ntfy_token"; down_coach; run_hc --quiet --notify
+rmdir "$REPO/secrets/ntfy_token"
+check "a directory in place of the file: R3, no request" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R3"'
+begin h14-dangling; no_token; ln -s "$WORK/no-such-token" "$REPO/secrets/ntfy_token"; down_coach; run_hc --quiet --notify
+no_token
+check "a dangling symlink is not a missing file: R3, no request" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R3"'
+i=0
+for bad in '' $'\n' 'badtok en' $'badtok\ten' $'badtok\x01en' 'badtok"en' 'badtok\en' $'badtok\nen' "badtok$(printf 'A%.0s' $(seq 1 251))"; do
+  i=$((i + 1))
+  token_row "h14-bad-$i" "$bad"
+  check "malformed token $i: R4, no request, no raw error" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R4" && err_has "  - $T_NOTRUN" && [[ "$(lines_of "$WORK/err")" == 4 ]]'
+  check "malformed token $i: not echoed" '! grep -qF badtok "$WORK/out" "$WORK/err"'
+done
+begin h14-nul; printf 'badtok\000en' > "$REPO/secrets/ntfy_token"; down_coach; run_hc --quiet --notify
+check "a NUL byte in the token: R4, no request, no raw error" '[[ $RC == 1 && $NREQ == 0 ]] && notify_failed_with "$R4" && [[ "$(lines_of "$WORK/err")" == 4 ]] && ! grep -qF badtok "$WORK/out" "$WORK/err"'
+token_row h14-max "$(printf 'A%.0s' $(seq 1 256))"
+check "256 characters are accepted" '[[ $NREQ == 1 ]] && nofail_msg'
+token_row h14-chars 'tk_fake.token~000+/=-'
+check "every character of a Bearer token is accepted and sent unchanged" '[[ $NREQ == 1 ]] && nofail_msg && [[ "$(sent_cfg | tail -n1)" == "header = \"Authorization: Bearer tk_fake.token~000+/=-\"" ]]'
 begin h14-j; write_token "$TOKEN"$'\r\n'; down_coach; run_hc --quiet --notify
-check "a CRLF line end is stripped" '[[ $NREQ == 1 ]] && nofail_msg'
-begin h14-k; write_token 'garbage-token'; down_coach
+check "a CRLF line end is stripped" '[[ $NREQ == 1 ]] && nofail_msg && [[ "$(sent_cfg)" == "$CFG_AUTH" ]]'
+begin h14-k; write_token 'badtok en'; down_coach
 mkdir -p "$STATE/fitness-coach-mcp"
 exec 9>> "$STATE/fitness-coach-mcp/healthcheck-notify.lock"
 flock -n 9
 run_hc --quiet --notify
 exec 9>&-
 check "token is checked before the lock (R4, not R5)" '[[ $NREQ == 0 ]] && notify_failed_with "$R4"'
+begin h14-healthy; write_token 'badtok en'
+run_hc --quiet --notify
+check "a malformed token fails a healthy run too: exit 1, R4 only, no state directory" '[[ $RC == 1 && $NREQ == 0 && ! -s "$WORK/out" ]] && notify_failed_with "$R4" && [[ "$(lines_of "$WORK/err")" == 1 && ! -e "$STATE/fitness-coach-mcp" ]]'
 
 echo "[H15: a held lock]"
 begin h15
@@ -444,22 +468,23 @@ else
 fi
 
 # --- H17, H18: without --notify nothing changes ---------------------------------------------------------------
-echo "[H17: no --notify, no Telegram, no state]"
+echo "[H17: no --notify, no ntfy, no state]"
 begin h17
 down_coach
 run_hc --quiet --notify
 cp "$SF" "$WORK/h17.state"
-rm -f "$FAKE/tg_config.log"
+ncfg="$(find "$FAKE" -name 'cfg.*' | wc -l)"
 run_hc --quiet
 check "problems: exit 1, no request, state byte-identical" '[[ $RC == 1 && $NREQ == 0 ]] && cmp -s "$SF" "$WORK/h17.state"'
-check "no Telegram call, nothing about notify in the output" '[[ ! -e "$FAKE/tg_config.log" ]] && ! grep -qi notify "$WORK/out" "$WORK/err"'
+check "no ntfy call, nothing about notify in the output" '[[ "$(find "$FAKE" -name "cfg.*" | wc -l)" == "$ncfg" ]] && ! grep -qi -e notify -e ntfy "$WORK/out" "$WORK/err"'
 begin h17b
-CHAT_LINE=""; write_env
+URL_LINE=""; write_env; write_token 'badtok en'
 run_hc --quiet
-check "healthy without a chat id and without --notify: exit 0, silent, no state directory" \
+check "healthy without a topic URL, with a malformed token and without --notify: exit 0, silent, no state directory" \
   '[[ $RC == 0 && ! -s "$WORK/out" && ! -s "$WORK/err" && ! -e "$STATE/fitness-coach-mcp" ]]'
 run_hc
-check "full report mentions no notify" '[[ $RC == 0 ]] && out_has "✔ All good." && ! grep -qi notify "$WORK/out"'
+check "full report mentions no notify" '[[ $RC == 0 ]] && out_has "✔ All good." && ! grep -qi -e notify -e ntfy "$WORK/out"'
+check "full report: the history line, and no line of the removed briefing and Telegram checks" 'out_has "✔ coach: nightly history on" && ! grep -qi -e briefing -e telegram -e scheduler "$WORK/out"'
 
 echo "[H18: bad arguments]"
 begin h18
@@ -608,7 +633,7 @@ echo "[H25: the notify lines of a full report]"
 begin h25
 down_coach
 run_hc --notify
-check "a sent message is announced" '[[ $RC == 1 && $NREQ == 1 ]] && out_has "✔ notify: Telegram message sent"'
+check "a sent message is announced" '[[ $RC == 1 && $NREQ == 1 ]] && out_has "✔ notify: ntfy message sent"'
 run_hc --notify
 check "an unchanged set is announced" '[[ $RC == 1 && $NREQ == 0 ]] && out_has "✔ notify: no change since the last run, nothing sent"'
 
@@ -619,40 +644,41 @@ fake coach_db_bad
 run_hc --quiet --notify
 fake_reset
 fake health-coach-mcp running/starting
-fake scheduler stopped
+fake history stopped
 run_hc --quiet --notify
-check "text" '[[ $RC == 1 && $NREQ == 1 && "$(sent_text)" == "$WARN fitness-coach-mcp: 2 problems${NL}New:${NL}- $T_SCHED${NL}Still:${NL}- coach-mcp: running/starting${NL}Resolved:${NL}- $T_DB" ]]'
+check "text" '[[ $RC == 1 && $NREQ == 1 && "$(sent_text)" == "$WARN fitness-coach-mcp: 2 problems${NL}New:${NL}- $T_HIST${NL}Still:${NL}- coach-mcp: running/starting${NL}Resolved:${NL}- $T_DB" ]]'
 
-echo "[H27: two-way Telegram: stopped is a problem, on, off and an older image are not]"
+echo "[H27: nightly history: stopped is a problem, on, off and an older image are not]"
 begin h27
-fake inbound stopped
+fake history stopped
 run_hc --notify
-check "stopped: exit 1, one request, the line and the key" '[[ $RC == 1 && $NREQ == 1 ]] && out_has "✘ $T_INB" && [[ "$(state_keys)" == "coach-inbound" ]]'
-check "stopped: the message names it" '[[ "$(sent_text)" == "$WARN fitness-coach-mcp: 1 problem${NL}New:${NL}- $T_INB" ]]'
-fake inbound on
+check "stopped: exit 1, one request, the line and the key" '[[ $RC == 1 && $NREQ == 1 ]] && out_has "✘ $T_HIST" && [[ "$(state_keys)" == "coach-history" ]]'
+check "stopped: the message names it" '[[ "$(sent_text)" == "$WARN fitness-coach-mcp: 1 problem${NL}New:${NL}- $T_HIST" ]]'
+fake history on
 run_hc --notify
-check "on: exit 0, the recovery message, the ok line" '[[ $RC == 0 && $NREQ == 1 ]] && out_has "✔ coach: two-way Telegram on"'
-fake inbound off
+check "on: exit 0, the recovery message, the ok line" '[[ $RC == 0 && $NREQ == 1 ]] && out_has "✔ coach: nightly history on"'
+fake history off
 run_hc
-check "off: exit 0 and its own ok line" '[[ $RC == 0 ]] && out_has "✔ coach: two-way Telegram off (COACH_TELEGRAM_INBOUND, or no private chat id in .env)"'
-fake inbound '?'
+check "off: exit 0 and its own ok line" '[[ $RC == 0 ]] && out_has "✔ coach: nightly history off (COACH_HISTORY_ENABLED in .env)"'
+fake history '?'
 run_hc
-check "an image without the field: exit 0 and a warning" '[[ $RC == 0 ]] && out_has "! coach: two-way Telegram state unknown"'
+check "an image without the field: exit 0 and a warning" '[[ $RC == 0 ]] && out_has "! coach: nightly history state unknown"'
+check "/healthz is asked for db and history only (static)" '[[ "$(grep -c "127.0.0.1:8000/healthz" "$SRC/scripts/healthcheck.sh")" == 2 ]] && ! grep -q -e "scheduler" -e "inbound" "$SRC/scripts/healthcheck.sh"'
 
 # --- H23: every call site has its own key ----------------------------------------------------------------------
 echo "[H23: keys]"
 begin h23a
 BDIR="$CASE/backups"; mkdir -p "$BDIR"; write_env "BACKUP_DIR=$BDIR"
 fake ts_bad; fake funnel_off; fake meta_bad; fake challenge_bad; fake dns_bad; fake garmin_bad; fake coach_db_bad
-fake scheduler stopped; fake history stopped; fake inbound stopped; fake hevy_bad; fake down gateway
+fake history stopped; fake hevy_bad; fake down gateway
 fake health-garmin-mcp running/unhealthy
 run_hc --quiet --notify
 nprob="$(grep '^✘ ' "$WORK/out" | grep -vc '^✘ Problems:' || true)"
-check "everything broken: exit 1, Problems: 16" '[[ $RC == 1 ]] && out_has "✘ Problems: 16"'
-check "problem lines = state lines = distinct keys" '[[ "$nprob" == 16 && "$(lines_of "$SF")" == 16 && "$(cut -f1 "$SF" | sort -u | wc -l | tr -d " ")" == 16 ]]'
+check "everything broken: exit 1, Problems: 14" '[[ $RC == 1 ]] && out_has "✘ Problems: 14"'
+check "problem lines = state lines = distinct keys" '[[ "$nprob" == 14 && "$(lines_of "$SF")" == 14 && "$(cut -f1 "$SF" | sort -u | wc -l | tr -d " ")" == 14 ]]'
 check "no key error" '! grep -q "needs a problem key" "$WORK/err" "$WORK/out"'
-check "the backup key is among them and was sent" 'grep -q "^backup	" "$SF" && grep -q "backup: no archive in BACKUP_DIR yet" "$LAST_JSON"'
-check "all keys" '[[ "$(state_keys)" == "container-gateway,container-garmin-mcp,tailscale-node,funnel-config,tailnet-metadata,tailnet-mcp-hevy,tailnet-mcp-garmin,tailnet-mcp-coach,funnel-dns,garmin-tokens,coach-db,coach-briefing,coach-history,coach-inbound,hevy-key,backup" ]]'
+check "the backup key is among them and was sent" 'grep -q "^backup	" "$SF" && grep -q "backup: no archive in BACKUP_DIR yet" "$FAKE/sent.$LAST_N.txt"'
+check "all keys" '[[ "$(state_keys)" == "container-gateway,container-garmin-mcp,tailscale-node,funnel-config,tailnet-metadata,tailnet-mcp-hevy,tailnet-mcp-garmin,tailnet-mcp-coach,funnel-dns,garmin-tokens,coach-db,coach-history,hevy-key,backup" ]]'
 begin h23b
 fake disc_bad; fake authz_bad
 run_hc --quiet --notify
@@ -693,19 +719,21 @@ run_hc
 check "(g) a node that is not running is not probed" '! grep -q ":8080/" "$FAKE/curl.log" && ! grep -q ":9002/" "$FAKE/curl.log" && ! grep -q "no IPv4 address" "$WORK/out"'
 
 # --- H21, H22: secrets in no output, no unexpected call -----------------------------------------------------
-echo "[H21: no token and no chat id on any command line or in any output]"
+echo "[H21: no topic URL and no token on any command line or in any output]"
 logs=("$WORK/all.out" "$WORK/all.err" "$ARGV_LOG")
-while IFS= read -r f; do logs+=("$f"); done < <(find "$WORK/cases" \( -name docker.log -o -name curl.log \))
+while IFS= read -r f; do logs+=("$f"); done < <(find "$WORK/cases" \( -name docker.log -o -name curl.log -o -name 'args.*' \))
 leak=0
-for needle in "$TOKEN" AAharness-token garbage-token HHHHHHHHHHHHHHHH "$CHAT" 1001234567890 12345678901234567890; do
+for needle in "$URL" ntfy.example.test fake-topic fake_topic 192.0.2.10 localhost "$TOKEN" tk_fake badurl badtok AAAAAAAAAAAAAAAA; do
   if grep -qF -- "$needle" "${logs[@]}"; then echo "  leak: $needle"; leak=1; fi
 done
-check "token and chat ids absent from stdout, stderr, docker.log, curl.log and the argv log" '[[ $leak == 0 ]]'
+check "URL and token absent from stdout, stderr, docker.log, curl.log and the argv log" '[[ $leak == 0 ]]'
 check "positive: python3 and flock were run (argv shims work)" 'grep -q "^python3 " "$ARGV_LOG" && grep -q "^flock " "$ARGV_LOG"'
 check "positive: curl was called with --data-binary" 'grep -rq --include=curl.log -e "--data-binary" "$WORK/cases"'
-check "positive: the token reached curl on stdin only" 'grep -rqF --include=tg_config.log -e "$TOKEN" "$WORK/cases"'
-check "positive: the chat id is in the request body" 'grep -q "\"chat_id\": $CHAT, " "$WORK/cases/seq/fake/sent.1.json"'
+check "positive: the URL reached curl on stdin only" 'grep -qxF "url = \"$URL\"" "$WORK/cases/seq/fake/cfg.1"'
+check "positive: the token reached curl on stdin only" 'grep -qxF "header = \"Authorization: Bearer $TOKEN\"" "$WORK/cases/seq/fake/cfg.1"'
+check "positive: the output of all runs is not empty" '[[ -s "$WORK/all.out" && -s "$WORK/all.err" ]]'
 check "no temporary directory left by any run" 'no_temp_left'
+check "no Telegram left in healthcheck.sh and lib.sh (static)" '! grep -qi -e telegram -e chat_id "$SRC/scripts/healthcheck.sh" "$SRC/scripts/lib.sh"'
 
 echo "[H22: no unexpected docker or curl call]"
 check "unexpected.log absent" '[[ ! -e "$WORK/unexpected.log" ]]'

@@ -1,14 +1,12 @@
-"""Recommendations of the Monday report (PR 39): a pure rule table over the ``get_weekly_report`` result.
+"""Recommendations of the weekly report (PR 39): a pure rule table over the ``get_weekly_report`` result.
 
-Only rules and numbers live here; the sentences are ``messages.WeeklyTexts.recommendation`` (one per item key, in
-every catalogue) and ``weekly.render_weekly`` formats the numbers. ``recommend`` reads only the keys it uses: an
-unknown flag is ignored, a flag without the numbers a rule needs gives no recommendation. The flags themselves need
-a final week (``trends._flags``), and so do the rules over them; only the unconfirmed-sessions rule also holds for a
-partial week. An item is ``{"key", "source", "numbers"}``: no prose, so the coach in claude.ai and the Telegram
-message say the same thing.
+Only rules and numbers live here. ``recommend`` reads only the keys it uses: an unknown flag is ignored, a flag
+without the numbers a rule needs gives no recommendation. The flags themselves need a final week
+(``trends._flags``), and so do the rules over them; only the unconfirmed-sessions rule also holds for a partial
+week. An item is ``{"key", "source", "numbers"}``: no prose, the coach in claude.ai puts it into words.
 
-A later signal (wave 2: deload, muscle gap) adds one ``Rule`` row with a free priority and one sentence per
-catalogue; numbers named ``*_h`` / ``*_min`` render as a duration, other numbers through ``fmt``.
+A later signal (wave 2: deload, muscle gap) adds one ``Rule`` row with a free priority; numbers named ``*_h`` /
+``*_min`` are durations.
 """
 
 from __future__ import annotations
@@ -22,7 +20,7 @@ from typing import Any
 from .load import ACWR_LOW, SPIKE_FACTOR, WINDOW_DAYS
 from .values import finite
 
-MAX_RECOMMENDATIONS = 3  # sentences in the Monday report and items in get_weekly_report
+MAX_RECOMMENDATIONS = 3  # items in get_weekly_report
 MAX_RECORDS = 3  # suspect exercise-days named in the one record-check sentence, then "+N"
 CAP_PCT = 30.0  # the cap of a load or time increase; equal to trends.FLAG_PCT (a test pins it; trends imports us)
 EASY_DAYS = 2  # easy days in the load-up, HRV and resting-HR sentences (cs "dny" agrees with 2-4)
@@ -173,7 +171,7 @@ ITEM_KEYS = (
     "load_spike", "endurance_load_up", "hrv_down", "resting_hr_up", "sleep_down", "detraining_running",
     "detraining_acwr", "endurance_time_up", "strength_volume_up", "endurance_load_down", "strength_record_suspect",
     "unconfirmed_sessions",
-)  # every key an item can carry: each has a sentence in every catalogue (test)
+)  # every key an item can carry
 
 
 def recommend(report: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -26,10 +26,8 @@ TMP_SECRETS="$(mktemp -d)"
 export SECRETS_DIR="$TMP_SECRETS"
 export PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-https://fitness-mcp.example.ts.net}"
 export OWNER_TAILSCALE_LOGIN="e2e-owner@test"
-# The morning briefing push stays off in the e2e stack, whatever the caller's .env says.
-export COACH_TELEGRAM_CHAT_ID=""
-export COACH_WEEKLY_PUSH=""
-# The nightly history job stays off too: no Garmin login and no internet in the e2e stack.
+# The nightly history job stays off, whatever the caller's .env says: no Garmin login and no internet in the
+# e2e stack.
 export COACH_HISTORY_ENABLED="false"
 # No home location in the e2e stack either: get_weather_forecast must answer with its "no location" error.
 export COACH_HOME_LATITUDE=""
@@ -74,7 +72,6 @@ put hevy_backend_token "$(python3 -c 'import secrets; print(secrets.token_urlsaf
 put garmin_backend_token "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 put garmin_readonly_token "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 put coach_backend_token "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-put telegram_bot_token ""
 put hevy_api_key "00000000-0000-0000-0000-000000000000"
 put ts_authkey "tskey-auth-unused-in-e2e"
 

@@ -5,7 +5,6 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from coach_mcp import store as store_module
-from coach_mcp.briefing import ALERT_KEYS
 from coach_mcp.store import (
     HISTORY_COLUMNS,
     MIGRATIONS,
@@ -17,8 +16,11 @@ from coach_mcp.store import (
 
 # The schema version of the strength tables: the only number that changes when this migration is renumbered.
 STRENGTH_VERSION = 5
-# The latest schema version (session RPE, PR 40); the other number pinned by hand.
-LATEST_VERSION = 11
+# The latest schema version (Telegram removed); the other number pinned by hand.
+LATEST_VERSION = 12
+# The migration that drops the state of the removed Telegram push (derived from the migration text).
+PUSH_REMOVED_VERSION = next(i + 1 for i, script in enumerate(MIGRATIONS) if "DROP TABLE telegram_inbound" in script)
+PUSH_TABLES = {"briefing_runs", "alert_state", "weekly_reports", "telegram_inbound"}
 # The schema version of the load alerts (derived from the migration text, so a rebase renumbers nothing here).
 LOAD_ALERTS_VERSION = next(i + 1 for i, script in enumerate(MIGRATIONS) if "detraining" in script)
 
@@ -27,6 +29,41 @@ def _tables(path) -> set[str]:
     conn = sqlite3.connect(path)
     try:
         return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        conn.close()
+
+
+def record_briefing_sent(store: Store, day: date, verdict: str, alerts: dict[str, tuple[bool, bool]]) -> None:
+    """What the removed push scheduler wrote (the tables exist only below PUSH_REMOVED_VERSION)."""
+    conn = sqlite3.connect(store.path)
+    try:
+        with conn:
+            conn.execute("INSERT INTO briefing_runs (date, verdict, sent_at) VALUES (?, ?, 'x')", (day.isoformat(), verdict))
+            for key, (holds, new) in alerts.items():
+                conn.execute(
+                    "INSERT INTO alert_state (key, value, evaluated_on, fired_on) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, evaluated_on = excluded.evaluated_on, "
+                    "fired_on = COALESCE(excluded.fired_on, alert_state.fired_on)",
+                    (key, int(holds), day.isoformat(), day.isoformat() if new else None),
+                )
+    finally:
+        conn.close()
+
+
+def alert_states(store: Store) -> dict[str, dict]:
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute("SELECT key, value, evaluated_on, fired_on FROM alert_state").fetchall()
+    finally:
+        conn.close()
+    return {key: {"value": value, "evaluated_on": on, "fired_on": fired} for key, value, on, fired in rows}
+
+
+def record_weekly_report_sent(store: Store, week: str) -> None:
+    conn = sqlite3.connect(store.path)
+    try:
+        with conn:
+            conn.execute("INSERT INTO weekly_reports (week, sent_at) VALUES (?, 'x')", (week,))
     finally:
         conn.close()
 
@@ -47,8 +84,6 @@ def test_empty_file_gets_schema_and_version(db_path):
         "athlete_constraints",
         "sessions",
         "notes",
-        "briefing_runs",
-        "alert_state",
         "history_days",
         "session_suggestions",
         "strength_workouts",
@@ -56,9 +91,8 @@ def test_empty_file_gets_schema_and_version(db_path):
         "hevy_sync",
         "race_predictions",
         "prediction_sync",
-        "weekly_reports",
-        "telegram_inbound",
     } <= _tables(db_path)
+    assert not PUSH_TABLES & _tables(db_path)
     assert _user_version(db_path) == SCHEMA_VERSION == len(MIGRATIONS) == LATEST_VERSION
     assert s.check() == SCHEMA_VERSION
 
@@ -188,38 +222,6 @@ def test_migration_2_upgrades_a_version_1_file_with_data(db_path, monkeypatch):
     assert session is not None and session["description"] == "Easy run"
     note = new.get_note(note_id)
     assert note is not None and note["text"] == "A note"
-    assert new.alert_states() == {}
-    assert new.briefing_sent(date(2026, 10, 7)) is False
-
-
-def test_record_briefing_sent_and_alert_state_upsert(store):
-    day1, day2 = date(2026, 10, 7), date(2026, 10, 8)
-    assert store.briefing_sent(day1) is False
-    store.record_briefing_sent(day1, "yellow", {"hrv_below_baseline": (True, True), "garmin_auth": (False, False)})
-    assert store.briefing_sent(day1) is True
-    assert store.briefing_sent(day2) is False
-    states = store.alert_states()
-    assert states["hrv_below_baseline"] == {"value": 1, "evaluated_on": "2026-10-07", "fired_on": "2026-10-07"}
-    assert states["garmin_auth"] == {"value": 0, "evaluated_on": "2026-10-07", "fired_on": None}
-
-    # Next day: still holds but not new -> fired_on is kept; garmin_auth becomes true and new.
-    store.record_briefing_sent(day2, "green", {"hrv_below_baseline": (True, False), "garmin_auth": (True, True)})
-    states = store.alert_states()
-    assert states["hrv_below_baseline"] == {"value": 1, "evaluated_on": "2026-10-08", "fired_on": "2026-10-07"}
-    assert states["garmin_auth"] == {"value": 1, "evaluated_on": "2026-10-08", "fired_on": "2026-10-08"}
-
-    # An alert absent from the update (unknown condition) is left alone.
-    store.record_briefing_sent(date(2026, 10, 9), "green", {})
-    assert store.alert_states() == states
-
-    with pytest.raises(sqlite3.IntegrityError):
-        store.record_briefing_sent(day1, "red", {"hrv_below_baseline": (False, False)})
-    # The failed call rolled back as a whole.
-    assert store.alert_states() == states
-
-    # Every alert key the code knows is accepted by the CHECK (rebuilt in migration 4).
-    store.record_briefing_sent(date(2026, 10, 10), "green", {key: (True, True) for key in ALERT_KEYS})
-    assert set(store.alert_states()) == set(ALERT_KEYS)
 
 
 # Keep in sync with the downgrade command in coach-mcp/README.md.
@@ -231,7 +233,7 @@ def test_downgrade_sql_returns_to_a_version_1_file(db_path, monkeypatch):
         m.setattr(store_module, "MIGRATIONS", MIGRATIONS[:2])
         new = Store(db_path)
         goal_id = new.insert_goal({"title": "Keep me"})
-        new.record_briefing_sent(date(2026, 10, 7), "green", {"garmin_auth": (False, False)})
+        record_briefing_sent(new, date(2026, 10, 7), "green", {"garmin_auth": (False, False)})
         assert _user_version(db_path) == 2
     conn = sqlite3.connect(db_path)
     try:
@@ -258,7 +260,7 @@ def test_migration_3_upgrades_a_version_2_file_with_data(db_path, monkeypatch):
             [{"date": date(2026, 10, 7), "type": "running", "description": "Easy run"}],
         )[1]
         note_id = old.insert_note(date(2026, 10, 7), "A note", session_id)
-        old.record_briefing_sent(date(2026, 10, 7), "yellow", {"hrv_below_baseline": (True, True)})
+        record_briefing_sent(old, date(2026, 10, 7), "yellow", {"hrv_below_baseline": (True, True)})
         assert _user_version(db_path) == 2
         assert "history_days" not in _tables(db_path)
     new = Store(db_path)
@@ -269,8 +271,6 @@ def test_migration_3_upgrades_a_version_2_file_with_data(db_path, monkeypatch):
     assert session is not None and session["description"] == "Easy run"
     note = new.get_note(note_id)
     assert note is not None and note["text"] == "A note"
-    assert new.briefing_sent(date(2026, 10, 7)) is True
-    assert new.alert_states()["hrv_below_baseline"]["value"] == 1
     assert "history_days" in _tables(db_path)
     assert new.history_rows(None, date(2030, 1, 1)) == []
 
@@ -292,14 +292,13 @@ def test_migration_3_upgrades_a_version_1_file_with_data(db_path, monkeypatch):
         assert not {"briefing_runs", "alert_state", "history_days"} & _tables(db_path)
     new = Store(db_path)
     assert _user_version(db_path) == SCHEMA_VERSION
-    assert {"briefing_runs", "alert_state", "history_days"} <= _tables(db_path)
+    assert "history_days" in _tables(db_path)
     goal = new.get_goal(goal_id)
     assert goal is not None and goal["title"] == "Keep me"
     session = new.get_session(session_id)
     assert session is not None and session["description"] == "Easy run"
     note = new.get_note(note_id)
     assert note is not None and note["text"] == "A note"
-    assert new.alert_states() == {}
     assert new.history_rows(None, date(2030, 1, 1)) == []
 
 
@@ -347,17 +346,18 @@ def test_migration_4_upgrades_a_version_3_file_with_data(db_path, monkeypatch):
         goal_id = old.insert_goal({"title": "Keep me"})
         session_id = _one_session(old)
         old.upsert_history_recovery(date(2026, 10, 5), {"readiness": 70}, date(2026, 10, 6))
-        old.record_briefing_sent(
-            date(2026, 10, 7), "yellow", {key: (i % 2 == 0, i % 3 == 0) for i, key in enumerate(old_keys)}
+        record_briefing_sent(old, date(2026, 10, 7), "yellow", {key: (i % 2 == 0, i % 3 == 0) for i, key in enumerate(old_keys)}
         )
-        before = old.alert_states()
+        before = alert_states(old)
         assert set(before) == set(old_keys)
         assert any(row["fired_on"] for row in before.values()) and any(not row["fired_on"] for row in before.values())
         assert _user_version(db_path) == 3
         assert "session_suggestions" not in _tables(db_path)
+    # Reopened with the list that ends at this migration: a later one drops alert_state.
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:4])
     new = Store(db_path)
-    assert _user_version(db_path) == SCHEMA_VERSION
-    assert new.alert_states() == before
+    assert _user_version(db_path) == 4
+    assert alert_states(new) == before
     goal = new.get_goal(goal_id)
     assert goal is not None and goal["title"] == "Keep me"
     session = new.get_session(session_id)
@@ -365,8 +365,8 @@ def test_migration_4_upgrades_a_version_3_file_with_data(db_path, monkeypatch):
     assert len(new.history_rows(None, date(2030, 1, 1))) == 1
     assert "session_suggestions" in _tables(db_path)
     assert new.suggestions_for([session_id]) == {}
-    new.record_briefing_sent(date(2026, 10, 8), "green", {"missed_planned_session": (True, True)})
-    assert new.alert_states()["missed_planned_session"] == {
+    record_briefing_sent(new, date(2026, 10, 8), "green", {"missed_planned_session": (True, True)})
+    assert alert_states(new)["missed_planned_session"] == {
         "value": 1,
         "evaluated_on": "2026-10-08",
         "fired_on": "2026-10-08",
@@ -391,8 +391,7 @@ def test_downgrade_4_sql_returns_to_a_version_3_file(db_path, monkeypatch):
         goal_id = new.insert_goal({"title": "Keep me"})
         session_id = _one_session(new)
         new.upsert_suggestions([(session_id, "no_activity", False, None)], date(2026, 10, 7))
-        new.record_briefing_sent(
-            date(2026, 10, 7), "green", {"garmin_auth": (False, False), "missed_planned_session": (True, True)}
+        record_briefing_sent(new, date(2026, 10, 7), "green", {"garmin_auth": (False, False), "missed_planned_session": (True, True)}
         )
         assert _user_version(db_path) == 4
     conn = sqlite3.connect(db_path)
@@ -407,13 +406,13 @@ def test_downgrade_4_sql_returns_to_a_version_3_file(db_path, monkeypatch):
         old = Store(db_path)
         goal = old.get_goal(goal_id)
         assert goal is not None and goal["title"] == "Keep me"
-        assert set(old.alert_states()) == {"garmin_auth", "missed_planned_session"}  # the old code ignores the new key
+        assert set(alert_states(old)) == {"garmin_auth", "missed_planned_session"}  # the old code ignores the new key
     with monkeypatch.context() as m:
         m.setattr(store_module, "MIGRATIONS", MIGRATIONS[:4])
         again = Store(db_path)
         assert _user_version(db_path) == 4
-        assert set(again.alert_states()) == {"garmin_auth", "missed_planned_session"}
-        assert again.alert_states()["missed_planned_session"]["value"] == 1
+        assert set(alert_states(again)) == {"garmin_auth", "missed_planned_session"}
+        assert alert_states(again)["missed_planned_session"]["value"] == 1
         assert "session_suggestions" in _tables(db_path)
         assert again.suggestions_for([session_id]) == {}
 
@@ -694,8 +693,7 @@ def test_migration_5_upgrades_a_version_4_file_with_data(db_path, monkeypatch):
         constraint_id = old.insert_constraint({"kind": "injury", "title": "Left knee"})
         session_id = _one_session(old)
         note_id = old.insert_note(date(2026, 10, 7), "A note", session_id)
-        old.record_briefing_sent(
-            date(2026, 10, 7), "yellow", {"hrv_below_baseline": (True, True), "missed_planned_session": (True, True)}
+        record_briefing_sent(old, date(2026, 10, 7), "yellow", {"hrv_below_baseline": (True, True), "missed_planned_session": (True, True)}
         )
         old.upsert_suggestions([(session_id, "matched", True, '{"source":"garmin","sport":"running","count":1}')], D3)
         suggestions = old.suggestions_for([session_id])
@@ -716,8 +714,6 @@ def test_migration_5_upgrades_a_version_4_file_with_data(db_path, monkeypatch):
     session, note = new.get_session(session_id), new.get_note(note_id)
     assert session is not None and session["description"] == "Easy run"
     assert note is not None and note["text"] == "A note"
-    assert new.briefing_sent(date(2026, 10, 7)) is True and new.alert_states()["hrv_below_baseline"]["value"] == 1
-    assert new.alert_states()["missed_planned_session"]["value"] == 1
     assert set(STRENGTH_TABLES) <= _tables(db_path)
     assert new.strength_workout_rows(None, date(2030, 1, 1)) == []
     assert new.hevy_templates() == {} and new.hevy_sync_state() is None and new.strength_template_ids() == set()
@@ -980,7 +976,7 @@ def test_migration_7_upgrades_a_version_6_file_with_data(db_path, monkeypatch):
     constraint_id = old.insert_constraint({"kind": "injury", "title": "Left knee"})
     session_id = _one_session(old)
     note_id = old.insert_note(date(2026, 10, 7), "A note", session_id)
-    old.record_briefing_sent(date(2026, 10, 7), "yellow", {"hrv_below_baseline": (True, True)})
+    record_briefing_sent(old, date(2026, 10, 7), "yellow", {"hrv_below_baseline": (True, True)})
     old.upsert_suggestions([(session_id, "matched", True, '{"source":"garmin","sport":"running","count":1}')], D3)
     old.upsert_history_recovery(D1, {"readiness": 70, "hrv_last_night_ms": 55.5, "hrv_status": "BALANCED"}, D2)
     old.upsert_history_recovery(D2, {"readiness": 65, "sleep_score": 80}, D3)
@@ -1001,7 +997,6 @@ def test_migration_7_upgrades_a_version_6_file_with_data(db_path, monkeypatch):
     session, note = new.get_session(session_id), new.get_note(note_id)
     assert session is not None and session["description"] == "Easy run"
     assert note is not None and note["text"] == "A note"
-    assert new.briefing_sent(date(2026, 10, 7)) is True
     assert new.suggestions_for([session_id])[session_id]["result"] == "matched"
     assert [n["id"] for n in new.search_notes("note", None, None, None, 10)] == [note_id]
 
@@ -1176,7 +1171,7 @@ def test_migration_8_upgrades_a_version_7_file_with_data(db_path, monkeypatch):
     constraint_id = old.insert_constraint({"kind": "injury", "title": "Left knee"})
     session_id = _one_session(old)
     note_id = old.insert_note(date(2026, 10, 7), "A note", session_id)
-    old.record_briefing_sent(date(2026, 10, 7), "yellow", {"hrv_below_baseline": (True, True)})
+    record_briefing_sent(old, date(2026, 10, 7), "yellow", {"hrv_below_baseline": (True, True)})
     old.upsert_history_recovery(D1, {"readiness": 70, "hrv_last_night_ms": 55.5}, D2)
     old.upsert_history_activities({D1: '{"running":{"count":1}}'}, D3)
     goals_before = old.list_goals()
@@ -1184,7 +1179,7 @@ def test_migration_8_upgrades_a_version_7_file_with_data(db_path, monkeypatch):
     assert NEW_TABLES.isdisjoint(_tables(db_path))
     new = Store(db_path)
     assert _user_version(db_path) == SCHEMA_VERSION
-    assert NEW_TABLES <= _tables(db_path)
+    assert NEW_TABLES - PUSH_TABLES <= _tables(db_path)
     (goal,) = new.list_goals()
     assert {k: goal[k] for k in goals_before[0]} == goals_before[0]
     assert goal["metric"] is None and goal["target_value"] is None
@@ -1194,7 +1189,6 @@ def test_migration_8_upgrades_a_version_7_file_with_data(db_path, monkeypatch):
     session, note = new.get_session(session_id), new.get_note(note_id)
     assert session is not None and session["description"] == "Easy run"
     assert note is not None and note["text"] == "A note"
-    assert new.briefing_sent(date(2026, 10, 7)) is True
     assert [n["id"] for n in new.search_notes("note", None, None, None, 10)] == [note_id]
 
 
@@ -1221,11 +1215,6 @@ def test_migration_8_checks(store, db_path):
         _raw(db_path, insert.format(col="time_5k_s"), ("2026-10-0", 1290))
     with pytest.raises(sqlite3.IntegrityError):
         _raw(db_path, "INSERT INTO prediction_sync (id, covered_from, synced_on, updated_at) VALUES (2, 'a', 'b', 'c')")
-    with pytest.raises(sqlite3.IntegrityError):
-        _raw(db_path, "INSERT INTO weekly_reports (week, sent_at) VALUES ('2026-W4', 'x')")
-    _raw(db_path, "INSERT INTO weekly_reports (week, sent_at) VALUES ('2026-W41', 'x')")
-    with pytest.raises(sqlite3.IntegrityError):
-        _raw(db_path, "INSERT INTO weekly_reports (week, sent_at) VALUES ('2026-W41', 'y')")
 
 
 def test_store_race_predictions_upserts_whole_days(store):
@@ -1266,14 +1255,6 @@ def test_store_race_predictions_is_one_transaction(store):
     assert store.prediction_sync_state() is None
 
 
-def test_weekly_report_sent_records_once(store):
-    assert store.weekly_report_sent("2026-W41") is False
-    store.record_weekly_report_sent("2026-W41")
-    assert store.weekly_report_sent("2026-W41") is True and store.weekly_report_sent("2026-W42") is False
-    with pytest.raises(sqlite3.IntegrityError):
-        store.record_weekly_report_sent("2026-W41")
-
-
 def test_downgrade_8_sql_returns_to_a_version_7_file(db_path, monkeypatch):
     # It is an 8 -> 7 recipe: the file is built at the prediction version.
     with monkeypatch.context() as m:
@@ -1282,7 +1263,7 @@ def test_downgrade_8_sql_returns_to_a_version_7_file(db_path, monkeypatch):
     goal_id = new.insert_goal({"title": "Keep me", "metric": "race_10k", "target_value": 2700.0})
     new.upsert_history_recovery(D1, {"readiness": 70}, D2)
     new.store_race_predictions({D1: {"time_5k_s": 1290}}, D3, D1)
-    new.record_weekly_report_sent("2026-W41")
+    record_weekly_report_sent(new, "2026-W41")
     conn = sqlite3.connect(db_path)
     try:
         conn.executescript(DOWNGRADE_8_SQL)
@@ -1307,51 +1288,7 @@ def test_downgrade_8_sql_returns_to_a_version_7_file(db_path, monkeypatch):
     assert goal is not None and goal["title"] == "Keep me" and goal["metric"] is None
 
 
-# ------------------------------------------------- two-way Telegram (migration 9, PR 22)
-
-INBOUND_VERSION = next(i + 1 for i, script in enumerate(MIGRATIONS) if "telegram_inbound" in script)
-# Keep in sync with the 9 -> 8 downgrade command in coach-mcp/README.md.
-DOWNGRADE_9_SQL = "BEGIN IMMEDIATE; DROP TABLE telegram_inbound; PRAGMA user_version = 8; COMMIT;"
-AT = datetime(2026, 10, 7, 12, 0, tzinfo=ZoneInfo("Europe/Prague"))
-
-
-def test_migration_9_upgrades_a_version_8_file_with_data(db_path, monkeypatch):
-    with monkeypatch.context() as m:
-        m.setattr(store_module, "MIGRATIONS", MIGRATIONS[: INBOUND_VERSION - 1])
-        old = Store(db_path)
-        note_id = old.insert_note(date(2026, 10, 7), "A note")
-        old.record_weekly_report_sent("2026-W41")
-    assert _user_version(db_path) == INBOUND_VERSION - 1 and "telegram_inbound" not in _tables(db_path)
-    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:INBOUND_VERSION])
-    new = Store(db_path)
-    assert _user_version(db_path) == INBOUND_VERSION and "telegram_inbound" in _tables(db_path)
-    assert new.inbound_state() is None
-    note = new.get_note(note_id)
-    assert note is not None and note["text"] == "A note" and new.weekly_report_sent("2026-W41")
-
-
-def test_migration_9_checks(store, db_path):
-    insert = "INSERT INTO telegram_inbound (id, bot_id, next_update_id, advanced_at) VALUES (?, ?, ?, 'x')"
-    for bad in ((2, "111111111", 5), (1, "", 5), (1, "1" * 21, 5), (1, None, 5), (1, "111111111", -1)):
-        with pytest.raises(sqlite3.IntegrityError):
-            _raw(db_path, insert, bad)
-    _raw(db_path, insert, (1, "1" * 20, 0))
-    with pytest.raises(sqlite3.IntegrityError):  # one row only
-        _raw(db_path, insert, (1, "111111111", 6))
-    _raw(db_path, "UPDATE telegram_inbound SET next_update_id = NULL, bot_id = '1'")
-
-
-def test_advance_inbound_keeps_one_row(store):
-    assert store.inbound_state() is None
-    store.advance_inbound("111111111", None, AT)
-    assert store.inbound_state() == {
-        "bot_id": "111111111", "next_update_id": None, "advanced_at": "2026-10-07T10:00:00+00:00",
-    }
-    store.advance_inbound("111111111", 42, AT.replace(hour=13))
-    store.advance_inbound("222222222", 7, AT.replace(hour=14))
-    assert store.inbound_state() == {
-        "bot_id": "222222222", "next_update_id": 7, "advanced_at": "2026-10-07T12:00:00+00:00",
-    }
+# ------------------------------------------------------------ transactions
 
 
 def test_a_transaction_holds_the_write_lock_from_its_first_read(store):
@@ -1380,45 +1317,6 @@ def test_a_transaction_rolls_back_when_its_block_raises(store):
     assert store.latest_notes(5) == []
 
 
-def test_a_note_and_its_offset_are_one_transaction(store):
-    store.advance_inbound("111111111", 10, AT)
-    before = store.inbound_state()
-    with pytest.raises(sqlite3.IntegrityError):  # the note fails its CHECK: the offset must not move
-        store.insert_note(date(2026, 10, 7), "x" * 2001, inbound=("111111111", 11, AT))
-    assert store.inbound_state() == before and store.latest_notes(5) == []
-    with pytest.raises(sqlite3.IntegrityError):  # the offset fails its CHECK: the note must not stay
-        store.insert_note(date(2026, 10, 7), "kept?", inbound=("", 11, AT))
-    assert store.inbound_state() == before and store.latest_notes(5) == []
-    note_id = store.insert_note(date(2026, 10, 7), "both", inbound=("111111111", 11, AT.replace(hour=13)))
-    state = store.inbound_state()
-    assert state is not None and state["next_update_id"] == 11 and state["advanced_at"] == "2026-10-07T11:00:00+00:00"
-    assert [n["id"] for n in store.latest_notes(5)] == [note_id]
-    plain = store.insert_note(date(2026, 10, 7), "no offset")  # the coach's add_note path
-    assert store.inbound_state() == state and plain == note_id + 1
-
-
-def test_downgrade_9_sql_returns_to_a_version_8_file(db_path, monkeypatch):
-    # It is a 9 -> 8 recipe: the file is built at the inbound version.
-    with monkeypatch.context() as m:
-        m.setattr(store_module, "MIGRATIONS", MIGRATIONS[:INBOUND_VERSION])
-        new = Store(db_path)
-    note_id = new.insert_note(date(2026, 10, 7), "From Telegram", inbound=("111111111", 11, AT))
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.executescript(DOWNGRADE_9_SQL)
-    finally:
-        conn.close()
-    assert _user_version(db_path) == INBOUND_VERSION - 1 and "telegram_inbound" not in _tables(db_path)
-    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[: INBOUND_VERSION - 1])
-    old = Store(db_path)
-    note = old.get_note(note_id)
-    assert note is not None and note["text"] == "From Telegram"
-    assert [n["id"] for n in old.search_notes("telegram", None, None, None, 10)] == [note_id]
-    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:INBOUND_VERSION])
-    again = Store(db_path)
-    assert _user_version(db_path) == INBOUND_VERSION and again.inbound_state() is None
-
-
 # ------------------------------------------------------- load alerts (PR 38)
 
 OLD_ALERT_KEYS = (
@@ -1436,10 +1334,9 @@ def test_migration_10_upgrades_a_version_9_file_with_data(db_path, monkeypatch):
         m.setattr(store_module, "MIGRATIONS", MIGRATIONS[: LOAD_ALERTS_VERSION - 1])
         old = Store(db_path)
         goal_id = old.insert_goal({"title": "Keep me"})
-        old.record_briefing_sent(
-            date(2026, 10, 7), "yellow", {key: (i % 2 == 0, i % 3 == 0) for i, key in enumerate(OLD_ALERT_KEYS)}
+        record_briefing_sent(old, date(2026, 10, 7), "yellow", {key: (i % 2 == 0, i % 3 == 0) for i, key in enumerate(OLD_ALERT_KEYS)}
         )
-        before = old.alert_states()
+        before = alert_states(old)
         assert set(before) == set(OLD_ALERT_KEYS)
         assert any(row["fired_on"] for row in before.values()) and any(not row["fired_on"] for row in before.values())
         assert _user_version(db_path) == LOAD_ALERTS_VERSION - 1
@@ -1447,12 +1344,12 @@ def test_migration_10_upgrades_a_version_9_file_with_data(db_path, monkeypatch):
     monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:LOAD_ALERTS_VERSION])
     new = Store(db_path)
     assert _user_version(db_path) == LOAD_ALERTS_VERSION
-    assert new.alert_states() == before
+    assert alert_states(new) == before
     goal = new.get_goal(goal_id)
     assert goal is not None and goal["title"] == "Keep me"
-    new.record_briefing_sent(date(2026, 10, 8), "green", {"detraining": (True, True), "load_spike": (False, False)})
-    assert new.alert_states()["detraining"] == {"value": 1, "evaluated_on": "2026-10-08", "fired_on": "2026-10-08"}
-    assert new.alert_states()["load_spike"]["value"] == 0
+    record_briefing_sent(new, date(2026, 10, 8), "green", {"detraining": (True, True), "load_spike": (False, False)})
+    assert alert_states(new)["detraining"] == {"value": 1, "evaluated_on": "2026-10-08", "fired_on": "2026-10-08"}
+    assert alert_states(new)["load_spike"]["value"] == 0
     conn = sqlite3.connect(db_path)
     try:
         with pytest.raises(sqlite3.IntegrityError):
@@ -1472,8 +1369,7 @@ def test_downgrade_10_sql_returns_to_a_version_9_file(db_path, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(store_module, "MIGRATIONS", MIGRATIONS[:LOAD_ALERTS_VERSION])
         new = Store(db_path)
-        new.record_briefing_sent(
-            date(2026, 10, 7),
+        record_briefing_sent(new, date(2026, 10, 7),
             "green",
             {"garmin_auth": (False, False), "detraining": (True, True), "load_spike": (True, True)},
         )
@@ -1487,13 +1383,13 @@ def test_downgrade_10_sql_returns_to_a_version_9_file(db_path, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(store_module, "MIGRATIONS", MIGRATIONS[: LOAD_ALERTS_VERSION - 1])
         old = Store(db_path)
-        assert set(old.alert_states()) == {"garmin_auth"}
+        assert set(alert_states(old)) == {"garmin_auth"}
     with monkeypatch.context() as m:
         m.setattr(store_module, "MIGRATIONS", MIGRATIONS[:LOAD_ALERTS_VERSION])
         again = Store(db_path)
         assert _user_version(db_path) == LOAD_ALERTS_VERSION
-        again.record_briefing_sent(date(2026, 10, 8), "green", {"detraining": (True, True), "load_spike": (True, True)})
-        assert {"detraining", "load_spike"} <= set(again.alert_states())
+        record_briefing_sent(again, date(2026, 10, 8), "green", {"detraining": (True, True), "load_spike": (True, True)})
+        assert {"detraining", "load_spike"} <= set(alert_states(again))
 
 
 # Position of the session RPE migration (PR 40), derived like the others.
@@ -1524,6 +1420,8 @@ def test_migration_11_upgrades_a_version_10_file_with_data(db_path, monkeypatch)
             raw.close()
         old_rows = [old.get_session(i) for i in ids]
         note_id = old.insert_note(date(2026, 10, 6), "Legs felt heavy", ids[0])
+    # Reopened with the list that ends at this migration: a later one must not move the number.
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:RPE_VERSION])
     new = Store(db_path)
     assert _user_version(db_path) == RPE_VERSION
     for i, before in zip(ids, old_rows, strict=True):
@@ -1614,3 +1512,77 @@ def test_session_rpe_lives_only_on_done(store):
     assert _state(store, copy_id) == ("planned", None)
     store.update_session_status(copy_id, "done", None, None, rpe=6)
     assert _state(store, copy_id) == ("done", 6)
+
+
+# ------------------------------------------------- Telegram removed (the push state tables are dropped)
+
+# Keep in sync with the downgrade command of this migration in coach-mcp/README.md.
+DOWNGRADE_PUSH_SQL = (
+    "BEGIN IMMEDIATE; "
+    "CREATE TABLE briefing_runs (date TEXT PRIMARY KEY, verdict TEXT NOT NULL CHECK (verdict IN "
+    "('green','yellow','red')), sent_at TEXT NOT NULL); "
+    "CREATE TABLE alert_state (key TEXT PRIMARY KEY CHECK (key IN ('hrv_below_baseline','resting_hr_elevated',"
+    "'acwr_out_of_range','missed_workout','garmin_auth','missed_planned_session','detraining','load_spike')), "
+    "value INTEGER NOT NULL CHECK (value IN (0, 1)), evaluated_on TEXT NOT NULL, fired_on TEXT); "
+    "CREATE TABLE weekly_reports (week TEXT PRIMARY KEY CHECK (length(week) = 8), sent_at TEXT NOT NULL); "
+    "CREATE TABLE telegram_inbound (id INTEGER PRIMARY KEY CHECK (id = 1), bot_id TEXT NOT NULL CHECK "
+    "(length(bot_id) BETWEEN 1 AND 20), next_update_id INTEGER CHECK (next_update_id IS NULL OR "
+    "next_update_id >= 0), advanced_at TEXT NOT NULL); "
+    f"PRAGMA user_version = {PUSH_REMOVED_VERSION - 1}; COMMIT;"
+)
+
+
+def _schema(path, tables) -> dict[str, list[tuple]]:
+    conn = sqlite3.connect(path)
+    try:
+        return {t: conn.execute(f"PRAGMA table_info({t})").fetchall() for t in sorted(tables)}
+    finally:
+        conn.close()
+
+
+def test_the_push_migration_drops_only_the_push_tables(db_path, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(store_module, "MIGRATIONS", MIGRATIONS[: PUSH_REMOVED_VERSION - 1])
+        old = Store(db_path)
+        goal_id = old.insert_goal({"title": "Keep me"})
+        session_id = _one_session(old)
+        note_id = old.insert_note(date(2026, 10, 7), "A note", session_id)
+        old.upsert_history_recovery(date(2026, 10, 6), {"readiness": 70}, date(2026, 10, 7))
+        record_briefing_sent(old, date(2026, 10, 7), "yellow", {"detraining": (True, True)})
+        record_weekly_report_sent(old, "2026-W41")
+        _raw(db_path, "INSERT INTO telegram_inbound (id, bot_id, next_update_id, advanced_at) VALUES (1, '1', 5, 'x')")
+        before = _tables(db_path)
+        assert PUSH_TABLES <= before and _user_version(db_path) == PUSH_REMOVED_VERSION - 1
+    new = Store(db_path)
+    assert _user_version(db_path) == SCHEMA_VERSION
+    assert _tables(db_path) == before - PUSH_TABLES
+    goal, session, note = new.get_goal(goal_id), new.get_session(session_id), new.get_note(note_id)
+    assert goal is not None and goal["title"] == "Keep me"
+    assert session is not None and session["description"] == "Easy run"
+    assert note is not None and note["text"] == "A note"
+    assert len(new.history_rows(None, date(2030, 1, 1))) == 1
+
+
+def test_downgrade_push_sql_returns_to_the_version_before(db_path, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(store_module, "MIGRATIONS", MIGRATIONS[: PUSH_REMOVED_VERSION - 1])
+        Store(db_path)
+        expected = _schema(db_path, PUSH_TABLES)
+    db_path.unlink()
+    with monkeypatch.context() as m:
+        m.setattr(store_module, "MIGRATIONS", MIGRATIONS[:PUSH_REMOVED_VERSION])
+        new = Store(db_path)
+        goal_id = new.insert_goal({"title": "Keep me"})
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(DOWNGRADE_PUSH_SQL)
+    finally:
+        conn.close()
+    assert _user_version(db_path) == PUSH_REMOVED_VERSION - 1
+    assert _schema(db_path, PUSH_TABLES) == expected  # the recreated tables are the ones the older code expects
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[: PUSH_REMOVED_VERSION - 1])
+    old = Store(db_path)
+    goal = old.get_goal(goal_id)
+    assert goal is not None and goal["title"] == "Keep me"
+    record_briefing_sent(old, date(2026, 10, 8), "green", {"load_spike": (True, True)})
+    assert alert_states(old)["load_spike"]["value"] == 1

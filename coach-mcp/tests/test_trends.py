@@ -13,7 +13,6 @@ from view_values import LIVE_TODAY, W45_DAY, W45_END, W45_SETS, FakeHistory, bes
 from conftest import TODAY
 from coach_mcp import plan, strength, trends
 from coach_mcp.trends import DAILY_METRICS, METRIC_NAMES, TOTAL_METRICS
-from coach_mcp.weekly import render_weekly
 
 
 @pytest.fixture
@@ -1245,14 +1244,6 @@ def seed_w45_bests(store):
         )
 
 
-W45_RECOMMENDATIONS_CS = (
-    "Doporučení:\n"
-    "- Pracovní série 77 proti průměru 4 týdnů 21,8: tento týden nejvýš 33 (1,5× průměr).\n"
-    "- Běh 0 km týdně proti obvyklým 10,2 km při cíli maraton: tento týden 3 lehké běhy, celkem 10 km.\n"
-    "- Zkontroluj v Hevy tyto záznamy a oprav chybně zapsané: Bench Press 4. 11. 100 kg × 5."
-)
-
-
 def test_weekly_report_w45_recommendations(store):
     seed_w45_bests(store)
     out = w45_report(store)
@@ -1268,7 +1259,6 @@ def test_weekly_report_w45_recommendations(store):
     assert out["recommendations"][2]["numbers"] == {
         "records": [{"exercise": "Bench Press", "date": "2026-11-04", "weight_kg": 100.0, "reps": 5}], "more": 0
     }
-    assert render_weekly(out, {"goals": []}, "cs").body.endswith(W45_RECOMMENDATIONS_CS)
 
 
 def test_weekly_report_recommends_confirming_matched_sessions(store, history):

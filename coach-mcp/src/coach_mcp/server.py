@@ -26,21 +26,17 @@ from . import __version__, goals, plan, strength, tools, trends
 from . import correlations
 from .auth import BackendToken, BearerAuthMiddleware
 from .clock import LocalClock
+from .compose import compose_briefing
 from .config import Settings
 from .garmin import GarminReader, GarminSource, HistorySource, exception_kind
 from .hevy import HevyReader, StrengthSource
 from .history import HistoryJob
-from .inbound import InboundPoller
-from .push import PushSender, TelegramPush, TextSender
-from .scheduler import BriefingScheduler, compose_briefing
 from .store import Store
 from .tools import PlannedSession, to_json
 from .weather import WeatherService
 
 log = logging.getLogger("coach_mcp.tools")
-briefing_log = logging.getLogger("coach_mcp.briefing")
 history_log = logging.getLogger("coach_mcp.history")
-inbound_log = logging.getLogger("coach_mcp.inbound")
 
 INSTRUCTIONS = (
     "Coach memory of the athlete: goals, constraints (injuries, limitations, availability, equipment), "
@@ -51,8 +47,8 @@ INSTRUCTIONS = (
     "proposal and get explicit confirmation first. "
     "Nothing is deleted: goals end as achieved or abandoned, constraints as resolved, replaced sessions "
     "as superseded. "
-    "get_daily_briefing returns the morning verdict (green / yellow / red) with its numbers, missing data, "
-    "today's planned sessions and alerts, computed the same way as the morning push from the current Garmin "
+    "get_daily_briefing returns today's verdict (green / yellow / red) with its numbers, missing data, "
+    "today's planned sessions and the alerts that hold now, computed by fixed rules from the current Garmin "
     "data; still read fresh Garmin data before planning. "
     "Its alerts include detraining (an endurance goal while ACWR or running volume "
     "dropped for 14 days) and a strength load spike (working sets of 7 days above 1.5x the usual). "
@@ -60,7 +56,7 @@ INSTRUCTIONS = (
     "use it for anything older than 28 days. get_weekly_report compares one ISO week with the previous four: "
     "use it for weekly reviews (it includes strength volume and sets per muscle group from Hevy, and session_load: "
     "sRPE x minutes of the done plan sessions) "
-    "and start from its recommendations (at most 3, the same as the Monday message). "
+    "and start from its recommendations (at most 3). "
     "When the athlete says how hard a done session was (RPE 1-10), propose update_session with rpe; do not chase "
     "it. Logging RPE in Hevy is optional. "
     "get_strength_progress returns the estimated 1RM (Epley) per exercise over time from the stored Hevy history "
@@ -74,8 +70,7 @@ INSTRUCTIONS = (
     "of that sport, or no_activity; final false while a late watch sync can still change it); "
     "get_coach_context lists those of the last 7 days in to_confirm. A suggestion alone sets no status "
     "(unless the server's opt-in automatic confirmation marks a final match done, with a linked note): "
-    "check it with the athlete and confirm it with update_session; the athlete can also confirm yesterday's "
-    "sessions with the buttons of the morning Telegram message."
+    "check it with the athlete and confirm it with update_session."
     " search_notes searches the whole notes log (get_coach_context has only the latest 10 notes); "
     "list_goals and list_constraints include achieved, abandoned and resolved entries. Search there "
     "before asking the athlete about something they may already have told the coach."
@@ -86,7 +81,6 @@ INSTRUCTIONS = (
     " A race or VO2max goal carries a metric and a target_value (set_goal); get_goal_progress returns its current "
     "value, the values 4 and 12 weeks ago, the trend per week and the projection to the target date, from the "
     "stored history."
-    " Notes and done or skipped sessions can also come from the athlete's own Telegram messages to the bot."
 )
 
 GoalStatus = Literal["active", "achieved", "abandoned"]
@@ -137,23 +131,10 @@ def build_server(
     today: Callable[[], date],
     *,
     garmin: GarminSource,
-    scheduler: BriefingScheduler | None,
     history: HistoryJob | None = None,
     weather: WeatherService,
-    inbound: InboundPoller | None = None,
 ) -> MCPServer:
-    state = {
-        "scheduler": "on" if scheduler is not None else "off",
-        "history": "on" if history is not None else "off",
-        "inbound": "on" if inbound is not None else "off",
-    }
-
-    def on_scheduler_done(done: asyncio.Task[None]) -> None:
-        if done.cancelled():  # the normal shutdown
-            return
-        state["scheduler"] = "stopped"
-        exc = done.exception()  # also marks the exception as retrieved
-        briefing_log.error("briefing status=stopped kind=%s", exception_kind(exc) if exc is not None else "returned")
+    state = {"history": "on" if history is not None else "off"}
 
     def on_history_done(done: asyncio.Task[None]) -> None:
         if done.cancelled():  # the normal shutdown
@@ -162,25 +143,12 @@ def build_server(
         exc = done.exception()  # also marks the exception as retrieved
         history_log.error("history status=stopped kind=%s", exception_kind(exc) if exc is not None else "returned")
 
-    def on_inbound_done(done: asyncio.Task[None]) -> None:
-        if done.cancelled():  # the normal shutdown
-            return
-        state["inbound"] = "stopped"
-        exc = done.exception()  # also marks the exception as retrieved
-        inbound_log.error("inbound status=stopped kind=%s", exception_kind(exc) if exc is not None else "returned")
-
     @contextlib.asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
         tasks: list[asyncio.Task[None]] = []
-        if scheduler is not None:
-            tasks.append(asyncio.create_task(scheduler.run()))
-            tasks[-1].add_done_callback(on_scheduler_done)
         if history is not None:
             tasks.append(asyncio.create_task(history.run()))
             tasks[-1].add_done_callback(on_history_done)
-        if inbound is not None:
-            tasks.append(asyncio.create_task(inbound.run()))
-            tasks[-1].add_done_callback(on_inbound_done)
         try:
             yield None
         finally:
@@ -344,10 +312,10 @@ def build_server(
 
     @tool("get_daily_briefing", _read_open("Daily briefing"))
     async def get_daily_briefing() -> Any:
-        """Today's morning briefing, computed the same way as the push notification from the current Garmin
-        data: a green / yellow / red verdict from deterministic rules (readiness, last night's HRV vs.
-        baseline, sleep, Body Battery at wake), the numbers behind it, what is missing, today's planned
-        sessions and the alerts (HRV below baseline 3+ nights, resting HR 5+ bpm above its 7-day average,
+        """Today's briefing from the current Garmin data: a green / yellow / red verdict from deterministic
+        rules (readiness, last night's HRV vs. baseline, sleep, Body Battery at wake), the numbers behind it,
+        what is missing, today's planned sessions, text (the same briefing in the athlete's language) and the
+        alerts, each with holds true, false or null for unknown (HRV below baseline 3+ nights, resting HR 5+ bpm above its 7-day average,
         load ratio outside Garmin's optimal range, yesterday's scheduled workout not completed,
         yesterday's planned session without a recorded activity, detraining toward an endurance goal (ACWR
         below 0.8 or running below half of the usual for 14 days), a strength load spike (working sets of 7
@@ -393,8 +361,8 @@ def build_server(
         as training load or strength volume up more than 30 %, detraining toward an endurance goal and a strength
         load spike (working sets above 1.5x the baseline). A suspect strength day (an e1RM far from the
         previous sessions) is no new best; it is listed in strength.to_check with a strength_record_suspect
-        flag. recommendations lists at most 3 next steps from those flags (key, source flag, numbers; the same
-        as the Monday message), safety first. session_load sums sRPE x minutes (Foster) of the done plan sessions
+        flag. recommendations lists at most 3 next steps from those flags (key, source flag, numbers),
+        safety first. session_load sums sRPE x minutes (Foster) of the done plan sessions
         for strength and endurance (RPE recorded with update_session, else for strength the mean RPE of that day's
         Hevy working sets; minutes from Garmin, else planned), with the counts of rated and unrated sessions, a
         four-week baseline and the week's monotony and strain (load_monotony flag above 2.0).
@@ -549,9 +517,7 @@ def build_server(
                 "status": "ok",
                 "db": "ok",
                 "schema_version": version,
-                "scheduler": state["scheduler"],
                 "history": state["history"],
-                "inbound": state["inbound"],
             }
         )
 
@@ -564,16 +530,11 @@ def create_app(
     today: Callable[[], date] | None = None,
     *,
     garmin: GarminSource | None = None,
-    push: PushSender | None = None,
     now: Callable[[], datetime] | None = None,
-    sleep: Callable[[float], Awaitable[None]] | None = None,
     history_source: HistorySource | None = None,
     history_sleep: Callable[[float], Awaitable[None]] | None = None,
     strength_source: StrengthSource | None = None,
     weather_transport: httpx2.AsyncBaseTransport | None = None,
-    replies: TextSender | None = None,
-    inbound_transport: httpx2.AsyncBaseTransport | None = None,
-    inbound_sleep: Callable[[float], Awaitable[None]] | None = None,
 ) -> ASGIApp:
     settings = settings or Settings.from_env()
     store = store or Store(settings.db_path)
@@ -598,28 +559,8 @@ def create_app(
         if settings.history_enabled
         else None
     )
-    scheduler = None
-    if settings.push_enabled:
-        scheduler = BriefingScheduler(
-            settings, store, garmin, push or TelegramPush(settings), now=now, sleep=sleep or asyncio.sleep
-        )
-    inbound = None
-    if settings.inbound_enabled:
-        inbound = InboundPoller(
-            settings,
-            store,
-            garmin,
-            replies or TelegramPush(settings),
-            now=now,
-            sleep=inbound_sleep or asyncio.sleep,
-            transport=inbound_transport,
-        )
-    elif settings.push_enabled and settings.telegram_inbound:
-        inbound_log.info("inbound status=off reason=group_chat")
     weather = WeatherService(settings, now=now, transport=weather_transport)
-    server = build_server(
-        store, settings, today, garmin=garmin, scheduler=scheduler, history=history, weather=weather, inbound=inbound
-    )
+    server = build_server(store, settings, today, garmin=garmin, history=history, weather=weather)
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=bool(settings.allowed_hosts),
         allowed_hosts=settings.allowed_hosts,

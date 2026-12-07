@@ -1,6 +1,6 @@
 """Read-only client for garmin-mcp: allowlisted read tools over MCP.
 
-The morning briefing calls ``BRIEFING_TOOLS`` and, on a retry, only ``SYNC_TOOL``, the nightly history job
+The daily briefing calls ``BRIEFING_TOOLS``, the nightly history job
 ``HISTORY_TOOLS`` (the daily race predictions, ``get_race_predictions``, are one of them; PR 14). The
 coach authenticates with its own read-only token (garmin-mcp refuses it every tool not annotated
 read-only) and calls nothing outside ``ALLOWED_TOOLS``.
@@ -28,7 +28,6 @@ from .config import Settings
 log = logging.getLogger("coach_mcp.garmin")
 
 BRIEFING_TOOLS = ("get_device_status", "get_recovery_snapshot", "get_hrv_trend", "list_scheduled_workouts")
-SYNC_TOOL = "get_device_status"
 HISTORY_TOOLS = ("get_recovery_snapshot", "list_activities", "get_race_predictions")
 # Every garmin-mcp tool the coach may call; garmin-mcp's write tools are not in it.
 ALLOWED_TOOLS = (
@@ -108,8 +107,6 @@ class GarminData:
 
 class GarminSource(Protocol):
     async def fetch(self, day: date) -> GarminData: ...
-
-    async def sync_check(self) -> LastSync | None: ...
 
 
 class HistorySource(Protocol):
@@ -275,31 +272,3 @@ class GarminReader:
             status = "partial"
         log.info("garmin status=%s ms=%.0f%s", status, (time.monotonic() - started) * 1000, failure)
         return data
-
-    async def sync_check(self) -> LastSync | None:
-        """The cheap retry check: only get_device_status (2 Garmin Connect requests, no /healthz).
-
-        None when there is no token, garmin-mcp does not answer, the tool fails or the time is unknown.
-        """
-        started = time.monotonic()
-        token = self._token()
-        outcome, payload = "no_credentials", None
-        if token is not None:
-            try:
-                async with httpx2.AsyncClient(
-                    headers={"Authorization": f"Bearer {token}"},
-                    timeout=httpx2.Timeout(30.0, read=90.0),
-                    transport=self._transport,
-                ) as http:
-                    with anyio.fail_after(180):
-                        async with Client(
-                            streamable_http_client(self._settings.garmin_url, http_client=http),
-                            read_timeout_seconds=90,
-                        ) as client:
-                            outcome, payload = await _call(client, SYNC_TOOL, {})
-            except Exception:  # never BaseException: a cancel (shutdown) must propagate
-                outcome = "unreachable"
-        last = parse_last_sync(payload) if outcome == "ok" else None
-        status = "ok" if last is not None else ("unknown" if outcome == "ok" else outcome)
-        log.info("garmin sync_check status=%s ms=%.0f", status, (time.monotonic() - started) * 1000)
-        return last

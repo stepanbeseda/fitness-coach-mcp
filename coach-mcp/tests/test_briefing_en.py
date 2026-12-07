@@ -31,34 +31,28 @@ For full load: readiness at least 70; sleep at least 7 h.
 Today in Garmin: Lehký běh 40 min
 Alerts:
 - Resting HR 58 bpm, 6 above the 7-day average of 52 bpm.
+- The acute to chronic load ratio 1.62 is outside Garmin's optimal range (high).
 - Yesterday's scheduled workout was not completed: Intervaly 6×800 m."""
 
-YELLOW_ROWS = {
-    "resting_hr_elevated": {"value": 0, "evaluated_on": "2026-10-06", "fired_on": None},
-    "acwr_out_of_range": {"value": 1, "evaluated_on": "2026-10-06", "fired_on": "2026-10-04"},
-    "garmin_auth": {"value": 0, "evaluated_on": "2026-10-06", "fired_on": None},
-}
-
-
 def test_english_is_the_default():
-    assert build_briefing(DAY, garmin_data(), [GREEN_SESSION], {}).message.title == GREEN_TITLE
+    assert build_briefing(DAY, garmin_data(), [GREEN_SESSION]).title == GREEN_TITLE
 
 
 def test_render_green_exact():
-    b = build_briefing(DAY, garmin_data(), [GREEN_SESSION], {}, language="en")
-    assert (b.message.title, b.message.body) == (GREEN_TITLE, GREEN_MESSAGE)
+    b = build_briefing(DAY, garmin_data(), [GREEN_SESSION], language="en")
+    assert (b.title, b.body) == (GREEN_TITLE, GREEN_MESSAGE)
 
 
 def test_render_yellow_with_missing_and_alerts_exact():
-    b = build_briefing(DAY, yellow_data(), [], YELLOW_ROWS, language="en")
-    assert (b.message.title, b.message.body) == (YELLOW_TITLE, YELLOW_MESSAGE)
+    b = build_briefing(DAY, yellow_data(), [], language="en")
+    assert (b.title, b.body) == (YELLOW_TITLE, YELLOW_MESSAGE)
 
 
 def test_language_changes_only_the_text():
-    en = build_briefing(DAY, yellow_data(), [], YELLOW_ROWS, language="en")
-    cs = build_briefing(DAY, yellow_data(), [], YELLOW_ROWS, language="cs")
-    assert en.verdict == cs.verdict and en.waiting == cs.waiting and en.alert_updates == cs.alert_updates
-    assert {k: v for k, v in en.payload.items() if k != "push"} == {k: v for k, v in cs.payload.items() if k != "push"}
+    en = build_briefing(DAY, yellow_data(), [], language="en")
+    cs = build_briefing(DAY, yellow_data(), [], language="cs")
+    assert en.verdict == cs.verdict and en.text != cs.text
+    assert {k: v for k, v in en.payload.items() if k != "text"} == {k: v for k, v in cs.payload.items() if k != "text"}
 
 
 @pytest.mark.parametrize("texts", list(LANGUAGES.values()))
@@ -77,7 +71,7 @@ def test_every_catalogue_names_every_key(texts):
 def _missing(local: str, utc: str) -> str:
     snapshot = {k: v for k, v in GREEN_SNAPSHOT.items() if k != "sleep"}
     data = garmin_data(snapshot=snapshot, device=device_status(utc, local))
-    body = build_briefing(DAY, data, [], {}, language="en").message.body
+    body = build_briefing(DAY, data, [], language="en").body
     return next(ln for ln in body.splitlines() if ln.startswith("Missing:"))
 
 
@@ -99,12 +93,12 @@ def test_stale_missed_session_line():
     sessions = [{"id": 1, "date": "2026-10-06", "type": "running", "description": "Intervals", "status": "planned",
                  "suggestion": {"result": "no_activity", "final": False, "evaluated_on": "2026-10-07"}}]
     data = garmin_data(device=device_status("2026-10-07T04:58:12Z", "2026-10-07T06:58"))
-    b = build_briefing(DAY, data, [], {}, yesterday_sessions=sessions, checked_at={1: "2026-10-07T01:30:00+00:00"},
+    b = build_briefing(DAY, data, [], yesterday_sessions=sessions, checked_at={1: "2026-10-07T01:30:00+00:00"},
                        language="en")
     assert (
         "- Planned yesterday with no activity in Garmin at the nightly check, before the watch's last sync "
         "(may be out of date): run – Intervals."
-    ) in b.message.body.splitlines()
-    fresh = build_briefing(DAY, data, [], {}, yesterday_sessions=sessions, checked_at={1: "2026-10-07T05:30:00+00:00"},
+    ) in b.body.splitlines()
+    fresh = build_briefing(DAY, data, [], yesterday_sessions=sessions, checked_at={1: "2026-10-07T05:30:00+00:00"},
                            language="en")
-    assert "- Planned yesterday with no activity in Garmin: run – Intervals." in fresh.message.body.splitlines()
+    assert "- Planned yesterday with no activity in Garmin: run – Intervals." in fresh.body.splitlines()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import sys
 
@@ -10,10 +9,9 @@ import uvicorn
 
 from .backup import backup_command, restore_command
 from .config import Settings, db_path_from_env
-from .scheduler import send_briefing_command, send_weekly_report_command
 from .server import create_app
 
-USAGE = "usage: python -m coach_mcp [send-briefing | send-weekly-report | backup | restore [PATH]]"
+USAGE = "usage: python -m coach_mcp [backup | restore [PATH]]"
 
 
 def configure_logging(level: str) -> None:
@@ -21,8 +19,8 @@ def configure_logging(level: str) -> None:
     # Library chatter (session lifecycle, HTTP client lines) is noise here; the
     # tool wrapper logs one line per call. The MCP SDK logs the text of every
     # ToolError at INFO and those texts can echo caller input, so keep it at
-    # WARNING or above. httpx2 logs every request URL at INFO, and the Telegram
-    # bot token and the weather request's coordinates are part of that URL.
+    # WARNING or above. httpx2 logs every request URL at INFO, and the weather
+    # request's coordinates are part of that URL.
     for name in ("mcp", "httpx", "httpx2", "httpcore", "httpcore2", "sse_starlette"):
         logging.getLogger(name).setLevel(logging.WARNING)
     # The SDK *client* (used to read garmin-mcp) logs every client message with
@@ -34,14 +32,6 @@ def configure_logging(level: str) -> None:
 
 def main(argv: list[str] | None = None) -> int | None:
     args = sys.argv[1:] if argv is None else argv
-    if args == ["send-briefing"]:
-        settings = Settings.from_env()
-        configure_logging(settings.log_level)
-        return asyncio.run(send_briefing_command(settings))
-    if args == ["send-weekly-report"]:
-        settings = Settings.from_env()
-        configure_logging(settings.log_level)
-        return asyncio.run(send_weekly_report_command(settings))
     if args == ["backup"] or (args[:1] == ["restore"] and len(args) <= 2):
         # Only the database path is needed: no logging set-up, no other settings.
         try:

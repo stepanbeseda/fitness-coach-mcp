@@ -1,6 +1,6 @@
 """The local clock: zone, now, today, local clock times, next occurrence and real seconds, DST transition days included.
 
-The DST rules are tested here only (PR 26): the scheduler, the history job and the inbound commands take their
+The DST rules are tested here only (PR 26): the history job and the tools take their
 local time from ``LocalClock``, and ``test_local_time_exists_once`` keeps it that way.
 """
 

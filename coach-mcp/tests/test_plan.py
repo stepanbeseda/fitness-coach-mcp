@@ -13,7 +13,7 @@ from coach_mcp.plan import Marked, Noted, Reason, Refusal
 
 TODAY = date(2026, 10, 7)
 AT = datetime(2026, 10, 7, 10, 0, tzinfo=UTC)
-TABLES = ("sessions", "notes", "telegram_inbound")
+TABLES = ("sessions", "notes")
 
 
 def seed(store: Any, day: str, status: str = "planned", moved_from_id: int | None = None) -> int:
@@ -180,12 +180,10 @@ def test_note_text_rules_in_order():
 
 
 def test_add_note_refusals_write_nothing(store):
-    store.advance_inbound("111111111", 10, AT)
     before = snapshot(store)
-    inbound = ("111111111", 11, AT)
     assert plan.add_note(store, TODAY, "x", session_id=999) == Refusal(Reason.NOT_FOUND, 999)
-    assert plan.add_note(store, TODAY, "x" * 2001, inbound=inbound) == Refusal(Reason.TEXT_TOO_LONG, length=2001)
-    assert plan.add_note(store, TODAY, "a\x00b", inbound=inbound) == Refusal(Reason.TEXT_NUL)
+    assert plan.add_note(store, TODAY, "x" * 2001) == Refusal(Reason.TEXT_TOO_LONG, length=2001)
+    assert plan.add_note(store, TODAY, "a\x00b") == Refusal(Reason.TEXT_NUL)
     assert plan.add_note(store, TODAY, "  ", session_id=999) == Refusal(Reason.TEXT_EMPTY)  # text before session
     assert snapshot(store) == before
 
@@ -195,18 +193,6 @@ def test_add_note_stores_the_trimmed_text_for_the_given_day(store):
     noted = plan.add_note(store, date(2026, 9, 1), "  felt heavy ", session_id=sid)
     assert isinstance(noted, Noted)
     assert (noted.note["date"], noted.note["text"], noted.note["session_id"]) == ("2026-09-01", "felt heavy", sid)
-    assert store.inbound_state() is None  # no offset without inbound
-
-
-def test_a_note_and_its_offset_are_one_transaction(store):
-    store.advance_inbound("111111111", 10, AT)
-    before = snapshot(store)
-    with pytest.raises(sqlite3.IntegrityError):  # the offset fails its CHECK: the note must not stay
-        plan.add_note(store, TODAY, "kept?", inbound=("", 11, AT))
-    assert snapshot(store) == before
-    noted = plan.add_note(store, TODAY, "both", inbound=("111111111", 11, AT))
-    assert isinstance(noted, Noted) and store.inbound_state()["next_update_id"] == 11
-    assert [n["id"] for n in store.latest_notes(5)] == [noted.note["id"]]
 
 
 # ------------------------------------------------------------------ session RPE (PR 40)
@@ -216,7 +202,7 @@ def test_done_with_rpe_is_kept_by_a_later_done(store):
     sid = seed(store, "2026-10-06")
     marked = plan.mark_session(store, TODAY, sid, "done", rpe=7)
     assert isinstance(marked, Marked) and marked.session["rpe"] == 7
-    again = plan.mark_session(store, TODAY, sid, "done")  # the Telegram /done path
+    again = plan.mark_session(store, TODAY, sid, "done")  # a second done without a value
     assert isinstance(again, Marked) and again.session["rpe"] == 7
     assert refused(plan.mark_session(store, TODAY, sid, "done", expect_planned=True)).reason is Reason.ALREADY_MARKED
     assert store.get_session(sid)["rpe"] == 7

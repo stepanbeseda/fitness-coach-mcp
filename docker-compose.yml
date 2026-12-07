@@ -182,17 +182,10 @@ services:
     image: fitness-coach-mcp/coach-mcp:${FCM_VERSION:-local}
     environment:
       HOME: /tmp
-      # The athlete's local time zone: what "today" means, and when the briefing and history jobs run.
+      # The athlete's local time zone: what "today" means, and when the nightly history job runs.
       TZ: ${ATHLETE_TZ:-Europe/Prague}
-      # Language of the morning briefing, the Monday report and the bot's replies: en (default) or cs.
+      # Language of the briefing text and of the automatic confirmation note: en (default) or cs.
       COACH_LANGUAGE: ${COACH_LANGUAGE:-}
-      COACH_TELEGRAM_CHAT_ID: ${COACH_TELEGRAM_CHAT_ID:-}
-      # Two-way Telegram (reads your messages to the bot); false turns it off, the briefing stays.
-      COACH_TELEGRAM_INBOUND: ${COACH_TELEGRAM_INBOUND:-}
-      COACH_BRIEFING_TIME: ${COACH_BRIEFING_TIME:-}
-      COACH_BRIEFING_CUTOFF: ${COACH_BRIEFING_CUTOFF:-}
-      COACH_BRIEFING_RETRY_MINUTES: ${COACH_BRIEFING_RETRY_MINUTES:-}
-      COACH_WEEKLY_PUSH: ${COACH_WEEKLY_PUSH:-}
       COACH_AUTO_CONFIRM_MATCHED: ${COACH_AUTO_CONFIRM_MATCHED:-}
       COACH_HISTORY_ENABLED: ${COACH_HISTORY_ENABLED:-}
       COACH_HISTORY_TIME: ${COACH_HISTORY_TIME:-}
@@ -207,7 +200,6 @@ services:
     secrets:
       - coach_backend_token
       - garmin_readonly_token
-      - telegram_bot_token
       - hevy_backend_token
     networks:
       - mcp
@@ -247,5 +239,3 @@ secrets:
     file: ${SECRETS_DIR:-./secrets}/garmin_readonly_token
   coach_backend_token:
     file: ${SECRETS_DIR:-./secrets}/coach_backend_token
-  telegram_bot_token:
-    file: ${SECRETS_DIR:-./secrets}/telegram_bot_token

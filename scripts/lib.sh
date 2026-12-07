@@ -50,15 +50,21 @@ require_env() {
   [[ -n "$PUBLIC_BASE_URL" ]] || die "Missing .env with PUBLIC_BASE_URL (cp .env.example .env && chmod 600 .env)."
 }
 
-# Bot tokens look like 123456789:AA... (digits, a colon, 30+ characters); coach-mcp checks the same shape.
-TELEGRAM_TOKEN_RE='^[0-9]{1,20}:[A-Za-z0-9_-]{30,64}$'
+# Shapes of the ntfy settings of `healthcheck.sh --notify`. Both values end up inside a quoted string of a curl
+# config (see ntfy_post), so neither may hold whitespace, a quote or a backslash.
+# The topic URL: http(s)://host[:port]/[prefix/]topic, without user info, query or fragment.
+NTFY_URL_RE='^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%-]+)+$'
+# The access token: the characters of an HTTP Bearer token (ntfy's own look like tk_...).
+NTFY_TOKEN_RE='^[A-Za-z0-9._~+/=-]{1,256}$'
 
-# telegram_api TOKEN METHOD OUT [BODY]: calls a Bot API method and prints the HTTP status (000 = no answer).
-# The token reaches curl through a config file on stdin, so it is never on a command line; the reply body
-# goes to OUT. BODY, a JSON file, makes the call a POST; the chat id and the text stay in that file.
-telegram_api() {
-  local body=()
-  [[ -z "${4:-}" ]] || body=(-H 'Content-Type: application/json' --data-binary "@$4")
-  printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$1" "$2" \
-    | curl -s --max-time 15 -o "$3" -w '%{http_code}' "${body[@]}" -K - || true
+# ntfy_post URL TOKEN TITLE BODY: publishes the plain-text file BODY to the ntfy topic URL and prints the HTTP
+# status (000 = no answer). An empty TOKEN sends no Authorization header. The topic URL and the token are both
+# secrets: they reach curl through a config on stdin, so neither is ever on a command line. The caller checks
+# URL against NTFY_URL_RE and TOKEN against NTFY_TOKEN_RE first.
+ntfy_post() {
+  {
+    printf 'url = "%s"\n' "$1"
+    [[ -z "$2" ]] || printf 'header = "Authorization: Bearer %s"\n' "$2"
+  } | curl -s --max-time 15 -o /dev/null -w '%{http_code}' -H "Title: $3" \
+        -H 'Content-Type: text/plain; charset=utf-8' --data-binary "@$4" -K - || true
 }
