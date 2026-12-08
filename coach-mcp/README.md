@@ -22,6 +22,7 @@ stay as `superseded`.
 | `set_constraint` | write | creates a constraint (`kind` + title + details), or changes the given fields; status `resolved` once it no longer applies |
 | `set_equipment` | write | saves the gym equipment profile: the kinds of equipment the athlete can train with (`barbell`, `dumbbell`, `kettlebell`, `cable`, `machine`, `smith_machine`, `plate`, `band`, `suspension`) and free-text `details` (concrete machines, weight limits); every call replaces the whole profile (see Gym equipment) |
 | `check_equipment` | read | checks Hevy exercise titles against the profile: per title the equipment its name states and `allowed` true / false / null; `not_available` and `to_judge` list the titles to replace or to judge |
+| `get_exercise_rotation` | read | from the stored Hevy history, per exercise: how many weeks in a row it has been done (`run_weeks`, `change_due`), or how long it has rested (`weeks_since_last`, `can_return`), with its muscle group and the equipment check (see Exercise rotation) |
 | `save_plan` | write | saves the plan for one ISO week: replaces planned sessions from today on (the old ones stay as `superseded`), keeps done, skipped, moved and past ones |
 | `update_session` | write | sets a session's status (`planned` / `done` / `skipped` / `moved`); `moved` with `new_date` creates a linked planned copy; `done` is refused for a session dated after today; optional note; optional `rpe` 1–10 with `done` (the session effort the athlete stated, counted in `session_load`) |
 | `add_note` | write | adds a dated note to the log, optionally linked to a session |
@@ -296,6 +297,32 @@ The check is on the kind only. Whether the gym has the concrete machine (`Leg Pr
 available) is for the coach to judge from `details`; the server cannot tell. The check does not block anything
 either: routines are written to Hevy by `hevy-mcp`, which `coach-mcp` does not sit in front of. The coach
 instructions make the check a step before every strength proposal.
+
+## Exercise rotation
+
+Doing the same exercises for months stalls progress and gets boring; changing everything every week makes
+progress impossible to measure. The rule the coach follows: the 2–4 main compound lifts of a block stay for the
+whole block (about 6 weeks), the accessories change with every block, and an accessory does not come back
+before a pause. `get_exercise_rotation` gives the counts for that, from the stored Hevy history (the nightly
+job; `available: false` before the first complete listing):
+
+- The window is the last `weeks` weeks ending today (default 16, 8–52).
+- An exercise is `in_use` while its last session is at most 14 days old. Its run is the unbroken stretch of
+  sessions ending there; a gap of more than 14 days starts a new run, so one missed week does not.
+  `run_weeks` counts from `run_start` to the last session, and `change_due` is true from `block_weeks` weeks on
+  (default 6, 3–12). `run_open: true` means the run starts within 14 days of the window start and may be longer
+  than the window shows.
+- Every other exercise is `resting`: `weeks_since_last`, and `can_return` from `pause_weeks` weeks on (default
+  4, 2–12).
+- Each exercise carries `muscle_group`, `sessions`, `last_date` and the equipment check of its title
+  (`equipment`, `allowed`, `reason`, as in `check_equipment`).
+- `muscle_groups` lists per muscle group the titles `in_use`, `change_due` and `can_return`; an exercise the
+  equipment profile rules out is never in `can_return`.
+
+The server only counts. Which exercises are the main lifts is agreed between the coach and the athlete and kept
+as a constraint of kind `other` (title `Strength block`, details: the main lifts and the block's end date), so
+that it is in `get_coach_context` in every conversation. An exercise never done in the window is not listed: it
+is free to use.
 
 ## Data
 
