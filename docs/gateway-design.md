@@ -65,7 +65,7 @@ network; no service publishes a port on the host.
   read-only for it. `coach-mcp` reads `hevy-mcp` with the internal `hevy-mcp` token (`hevy_backend_token`),
   which has full rights there, held back by a two-tool allowlist in code (see Known limitations).
 - A compromised backend holds only the secrets mounted into it (`coach-mcp` also holds the read-only Garmin
-  token, `hevy_backend_token` and the Telegram bot token). It cannot mint client tokens.
+  token and `hevy_backend_token`). It cannot mint client tokens.
 
 What the model in claude.ai can be made to do through tool results is a separate question; see the README,
 Security model, "LLM / prompt injection".

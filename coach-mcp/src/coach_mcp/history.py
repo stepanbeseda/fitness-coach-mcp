@@ -37,7 +37,7 @@ from .config import Settings
 from .garmin import HistorySource, exception_kind
 from .hevy import StrengthSource
 from .history_view import MAX_FAILURES, REFETCH_DAYS, HistoryView
-from .messages import reply_texts, texts
+from .messages import texts
 from .reconcile import RECONCILE_DAYS, suggest
 from .store import Store
 from .values import finite
@@ -428,21 +428,9 @@ class HistoryJob:
         self._due: datetime | None = None
         self._backoff = RATE_LIMIT_BACKOFF_SECONDS
 
-    # ----------------------------------------------------------------- time
-
-    def _in_briefing_window(self, now: datetime) -> bool:
-        clock = self._clock
-        day = clock.day_of(now)
-        start = clock.at(day, self._settings.briefing_time)
-        end = clock.at(day, self._settings.briefing_cutoff)
-        return clock.until(start, now) <= 0 < clock.until(end, now)
-
     # ----------------------------------------------------------------- loop
 
     async def run(self) -> None:
-        if self._settings.briefing_time <= self._settings.history_time < self._settings.briefing_cutoff:
-            # Accepted: the run due at history_time is paused and starts at the cutoff. Said once per start.
-            log.warning("history status=config_warning reason=time_in_briefing_window")
         while True:
             try:
                 delay = await self.tick()
@@ -464,8 +452,6 @@ class HistoryJob:
         if outcome == "done":
             self._due = self._clock.next_at(self._settings.history_time, after)
             self._backoff = RATE_LIMIT_BACKOFF_SECONDS
-        elif outcome == "paused":
-            self._due = self._clock.at(self._clock.day_of(after), self._settings.briefing_cutoff)
         elif outcome in ("rate_limited", "service_error"):  # one shared backoff
             self._due = after + timedelta(seconds=self._backoff)
             self._backoff = min(self._backoff * 2, MAX_BACKOFF_SECONDS)
@@ -545,17 +531,17 @@ class HistoryJob:
         if crash is not None:
             raise crash  # after the reconcile step and the Garmin line: run() logs "crashed" and retries
         scheduled = outcome
-        if outcome == "done" and predictions_outcome in ("rate_limited", "paused"):
-            scheduled = predictions_outcome  # the only two outcomes of the predictions part that steer scheduling
+        if outcome == "done" and predictions_outcome == "rate_limited":
+            scheduled = predictions_outcome  # the only outcome of the predictions part that steers scheduling
         return scheduled if strength_outcome is None else combined_outcome(scheduled, strength_outcome)
 
     def _auto_confirm(self, today: date) -> int:
         """Mark done each planned session of the reconcile window whose suggestion, stored by this run, is matched
         and final, with a note naming the source and the evidence; returns how many were marked. Plan refuses a
-        session the athlete marked meanwhile (``expect_planned``), so a tap always wins. Never marks skipped."""
+        session that was marked meanwhile (``expect_planned``), so the athlete's own answer always wins. Never marks skipped."""
         first, last = today - timedelta(days=RECONCILE_DAYS), today - timedelta(days=1)
         language = self._settings.language
-        t, r = texts(language), reply_texts(language)
+        t = texts(language)
         rows = sorted(
             (row for row in self._store.sessions_between(first, last) if row["status"] == "planned"),
             key=lambda row: row["id"],
@@ -568,7 +554,7 @@ class HistoryJob:
                 continue
             if suggestion["evaluated_on"] != today.isoformat():
                 continue
-            note = confirm.auto_note(t, r, row, json.loads(suggestion["evidence"]))
+            note = confirm.auto_note(t, row, json.loads(suggestion["evidence"]))
             outcome = plan.mark_session(self._store, today, row["id"], "done", note=note, expect_planned=True)
             if isinstance(outcome, plan.Marked):
                 confirmed += 1
@@ -633,8 +619,6 @@ class HistoryJob:
         budget = max(0, REPAIR_DAYS_PER_NIGHT - answered_today)
         if not run.pending and not (repairs and budget):
             return "done"
-        if self._in_briefing_window(self._now()):
-            return "paused"
         auth = await self._source.auth_state()
         if auth is None:
             return "unreachable"
@@ -666,11 +650,9 @@ class HistoryJob:
         return blocks
 
     async def _pace(self, run: _Run) -> None:
-        """The configured delay before every backend call of the run but the first; the briefing window stops it."""
+        """The configured delay before every backend call of the run but the first."""
         if run.calls:
             await self._sleep(self._settings.history_call_delay_seconds)
-            if self._in_briefing_window(self._now()):
-                raise _Stop("paused")
         run.calls += 1
 
     async def _call(self, name: str, args: dict[str, Any], run: _Run) -> tuple[str, dict[str, Any] | None]:
@@ -807,8 +789,6 @@ class HistoryJob:
             return None
         days = 0
         try:
-            if self._in_briefing_window(self._now()):
-                raise _Stop("paused")
             await self._pace(run)
             args = {"start_date": asked[0].isoformat(), "end_date": asked[1].isoformat()}
             outcome, payload = await self._predictions.history_call("get_race_predictions", args)
@@ -874,9 +854,7 @@ class HistoryJob:
         due = strength.listing_due(state, first, today)
         todo = self._templates_to_fetch(today)
         if not due and not todo:
-            return "done"  # no call, no window check
-        if self._in_briefing_window(self._now()):
-            return "paused"
+            return "done"  # no call
         if due:
             since, full = strength.listing_since(state, first, self._clock.zone)
             started = self._now()

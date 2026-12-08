@@ -18,7 +18,6 @@ from coach_mcp.briefing import (
     alert_conditions,
     criteria_from_snapshot,
     decide_verdict,
-    is_new,
     nights_below_baseline,
 )
 from coach_mcp.briefing import build_briefing as _build_briefing
@@ -49,6 +48,11 @@ QUIET_SIGNALS = load_signals(w45_history(quiet=True), [W45_GOAL], W45_DAY)
 UNKNOWN_SIGNALS = load_signals(FakeHistory(), [W45_GOAL], W45_DAY)
 # Every rendering assertion in this module is about the Czech catalogue.
 build_briefing = partial(_build_briefing, language="cs")
+
+
+def holds(b: briefing.Briefing) -> dict[str, bool | None]:
+    """Alert key -> holds (True, False or None for unknown) of the payload."""
+    return {a["key"]: a["holds"] for a in b.payload["alerts"]}
 
 
 def snapshot(**sections: Any) -> dict[str, Any]:
@@ -360,38 +364,17 @@ def test_alert_conditions_cover_every_key_with_all_three_outcomes():
         assert outcomes == {True, False, None}, key
 
 
-def test_is_new():
-    today = DAY.isoformat()
-    assert is_new(True, None, DAY) is True  # never seen
-    assert is_new(True, {"value": 0, "evaluated_on": YESTERDAY, "fired_on": None}, DAY) is True
-    assert is_new(True, {"value": 1, "evaluated_on": YESTERDAY, "fired_on": "2026-10-04"}, DAY) is False
-    assert is_new(True, {"value": 1, "evaluated_on": YESTERDAY, "fired_on": None}, DAY) is False
-    # already announced today stays new, so the tool and a manual send repeat the morning's push
-    assert is_new(True, {"value": 1, "evaluated_on": today, "fired_on": today}, DAY) is True
-    assert is_new(False, None, DAY) is False
-    assert is_new(False, {"value": 0, "evaluated_on": YESTERDAY, "fired_on": None}, DAY) is False
-    assert is_new(None, None, DAY) is False
-    assert is_new(None, {"value": 0, "evaluated_on": YESTERDAY, "fired_on": None}, DAY) is False
-    # an event alert (yesterday's missed workout) ignores the previous evaluation
-    held_yesterday = {"value": 1, "evaluated_on": YESTERDAY, "fired_on": YESTERDAY}
-    assert is_new(True, held_yesterday, DAY, event=True) is True
-    assert is_new(True, held_yesterday, DAY) is False
-    assert is_new(False, None, DAY, event=True) is False
-    assert is_new(None, None, DAY, event=True) is False
-
-
-def test_missed_workout_on_consecutive_days_is_reported_each_day():
-    rows = {"missed_workout": {"value": 1, "evaluated_on": YESTERDAY, "fired_on": YESTERDAY}}
-    sched = scheduled([{"date": YESTERDAY, "name": "Tempo 10 km", "completed": False}])
-    b = build_briefing(DAY, garmin_data(scheduled=sched), [], rows)
-    alert = next(a for a in b.payload["alerts"] if a["key"] == "missed_workout")
-    assert alert == {"key": "missed_workout", "holds": True, "new": True}
-    assert "- Včera naplánovaný trénink nebyl splněn: Tempo 10 km." in b.message.body.splitlines()
-    # a state alert in the same situation stays quiet
-    state_rows = {"resting_hr_elevated": {"value": 1, "evaluated_on": YESTERDAY, "fired_on": YESTERDAY}}
+def test_an_alert_is_listed_every_day_it_holds():
+    # nothing is remembered between calls: the same condition on the next day is listed again
     data = garmin_data(snapshot=snapshot(resting_hr={"today": 60, "avg_7d": 50}))
-    quiet = build_briefing(DAY, data, [], state_rows)
-    assert next(a for a in quiet.payload["alerts"] if a["key"] == "resting_hr_elevated")["new"] is False
+    line = "- Klidová tepovka 60 bpm, o 10 víc než 7denní průměr 50 bpm."
+    for day in (DAY, DAY + timedelta(days=1)):
+        b = _build_briefing(day, data, [], language="cs")
+        assert holds(b)["resting_hr_elevated"] is True and line in b.body.splitlines()
+    sched = scheduled([{"date": YESTERDAY, "name": "Tempo 10 km", "completed": False}])
+    b = build_briefing(DAY, garmin_data(scheduled=sched), [])
+    assert next(a for a in b.payload["alerts"] if a["key"] == "missed_workout") == {"key": "missed_workout", "holds": True}
+    assert "- Včera naplánovaný trénink nebyl splněn: Tempo 10 km." in b.body.splitlines()
 
 
 # --------------------------------------------------------------- rendering
@@ -416,24 +399,17 @@ Pro plnou zátěž: readiness aspoň 70; spánek aspoň 7 h.
 Dnes v Garminu: Lehký běh 40 min
 Upozornění:
 - Klidová tepovka 58 bpm, o 6 víc než 7denní průměr 52 bpm.
+- Poměr akutní a chronické zátěže 1,62 je mimo optimální rozsah Garminu (vysoký).
 - Včera naplánovaný trénink nebyl splněn: Intervaly 6×800 m."""
 
 GREEN_TITLE = "\U0001f7e2 ZELENÁ · ranní briefing 7. 10."
 YELLOW_TITLE = "\U0001f7e1 \u26a0\ufe0f ŽLUTÁ · ranní briefing 7. 10."
 
-YELLOW_ROWS = {
-    "resting_hr_elevated": {"value": 0, "evaluated_on": YESTERDAY, "fired_on": None},
-    "acwr_out_of_range": {"value": 1, "evaluated_on": YESTERDAY, "fired_on": "2026-10-04"},
-    "garmin_auth": {"value": 0, "evaluated_on": YESTERDAY, "fired_on": None},
-}
-
-
-def test_missed_planned_session_on_consecutive_days_is_reported_each_day():
-    rows = {"missed_planned_session": {"value": 1, "evaluated_on": YESTERDAY, "fired_on": YESTERDAY}}
-    b = build_briefing(DAY, garmin_data(), [], rows, yesterday_sessions=[ys(result="no_activity")])
+def test_missed_planned_session_is_listed():
+    b = build_briefing(DAY, garmin_data(), [], yesterday_sessions=[ys(result="no_activity")])
     alert = next(a for a in b.payload["alerts"] if a["key"] == "missed_planned_session")
-    assert alert == {"key": "missed_planned_session", "holds": True, "new": True}
-    assert "- Včera v plánu bez aktivity v Garminu: běh – Intervaly 6×800 m." in b.message.body.splitlines()
+    assert alert == {"key": "missed_planned_session", "holds": True}
+    assert "- Včera v plánu bez aktivity v Garminu: běh – Intervaly 6×800 m." in b.body.splitlines()
 
 
 def test_render_missed_planned_session_text_exact():
@@ -443,35 +419,33 @@ def test_render_missed_planned_session_text_exact():
         ys("strength", result="no_activity", description="Celé tělo", id_=2),
         ys("cycling", result="matched", id_=3),
     ]
-    b = build_briefing(DAY, garmin_data(scheduled=sched), [], {}, yesterday_sessions=sessions)
-    tail = b.message.body.split("Upozornění:\n")[1].splitlines()
+    b = build_briefing(DAY, garmin_data(scheduled=sched), [], yesterday_sessions=sessions)
+    tail = b.body.split("Upozornění:\n")[1].splitlines()
     assert tail == [
         "- Včera naplánovaný trénink nebyl splněn: Tempo.",
         "- Včera v plánu bez aktivity v Garminu: běh – Intervaly 6×800 m; síla – Celé tělo.",
     ]
-    assert "\u26a0\ufe0f" in b.message.title
+    assert "\u26a0\ufe0f" in b.title
 
 
 def test_render_green_exact():
-    b = build_briefing(DAY, garmin_data(), [GREEN_SESSION], {})
+    b = build_briefing(DAY, garmin_data(), [GREEN_SESSION])
     assert b.verdict == "green"
-    assert b.message.title == GREEN_TITLE
-    assert b.message.body == GREEN_MESSAGE
-    assert b.message.text == GREEN_TITLE + "\n\n" + GREEN_MESSAGE
-    assert b.waiting is False
+    assert b.title == GREEN_TITLE
+    assert b.body == GREEN_MESSAGE
+    assert b.text == GREEN_TITLE + "\n\n" + GREEN_MESSAGE
     assert b.payload["missing"] == []
     assert b.payload["planned"] == [GREEN_SESSION]
-    assert b.payload["push"] == {"text": b.message.text}
-    assert all(a["new"] is False for a in b.payload["alerts"])
-    assert "Pro plnou zátěž" not in b.message.body and "Upozornění" not in b.message.body
+    assert b.payload["text"] == b.text
+    assert not any(a["holds"] for a in b.payload["alerts"])
+    assert "Pro plnou zátěž" not in b.body and "Upozornění" not in b.body
 
 
 def test_render_yellow_with_missing_and_alerts_exact():
-    b = build_briefing(DAY, yellow_data(), [], YELLOW_ROWS)
+    b = build_briefing(DAY, yellow_data(), [])
     assert b.verdict == "yellow"
-    assert b.message.title == YELLOW_TITLE
-    assert b.message.body == YELLOW_MESSAGE
-    assert b.waiting is True
+    assert b.title == YELLOW_TITLE
+    assert b.body == YELLOW_MESSAGE
     assert b.payload == {
         "date": "2026-10-07",
         "verdict": "yellow",
@@ -485,14 +459,14 @@ def test_render_yellow_with_missing_and_alerts_exact():
         "planned": [],
         "garmin_today": ["Lehký běh 40 min"],
         "alerts": [
-            {"key": "hrv_below_baseline", "holds": None, "new": False},
-            {"key": "resting_hr_elevated", "holds": True, "new": True},
-            {"key": "acwr_out_of_range", "holds": True, "new": False},
-            {"key": "missed_workout", "holds": True, "new": True},
-            {"key": "missed_planned_session", "holds": False, "new": False},
-            {"key": "garmin_auth", "holds": False, "new": False},
-            {"key": "detraining", "holds": None, "new": False},
-            {"key": "load_spike", "holds": None, "new": False},
+            {"key": "hrv_below_baseline", "holds": None},
+            {"key": "resting_hr_elevated", "holds": True},
+            {"key": "acwr_out_of_range", "holds": True},
+            {"key": "missed_workout", "holds": True},
+            {"key": "missed_planned_session", "holds": False},
+            {"key": "garmin_auth", "holds": False},
+            {"key": "detraining", "holds": None},
+            {"key": "load_spike", "holds": None},
         ],
         "garmin": {
             "auth": "ok",
@@ -503,38 +477,28 @@ def test_render_yellow_with_missing_and_alerts_exact():
                 "list_scheduled_workouts": "ok",
             },
         },
-        "push": {"text": YELLOW_TITLE + "\n\n" + YELLOW_MESSAGE},
-    }
-    # only known conditions are written back; the unknown HRV streak is not
-    assert b.alert_updates == {
-        "resting_hr_elevated": (True, True),
-        "acwr_out_of_range": (True, False),
-        "missed_workout": (True, True),
-        "missed_planned_session": (False, False),
-        "garmin_auth": (False, False),
+        "text": YELLOW_TITLE + "\n\n" + YELLOW_MESSAGE,
     }
 
 
 def test_render_red_title_line():
-    b = build_briefing(DAY, garmin_data(snapshot=snapshot(readiness={"score": 30})), [], {})
+    b = build_briefing(DAY, garmin_data(snapshot=snapshot(readiness={"score": 30})), [])
     assert b.verdict == "red"
-    assert b.message.title == "\U0001f534 ČERVENÁ · ranní briefing 7. 10."  # red alone, no warning
-    assert b.message.text.splitlines()[0] == b.message.title
-    assert b.message.text.splitlines()[1] == ""
-    assert b.message.body.splitlines()[0] == (
+    assert b.title == "\U0001f534 ČERVENÁ · ranní briefing 7. 10."  # red alone, no warning
+    assert b.text.splitlines()[0] == b.title
+    assert b.text.splitlines()[1] == ""
+    assert b.body.splitlines()[0] == (
         "Verdikt: červená – jen regenerace: lehké kardio v zóně 1–2 na 20–40 min, mobilita, nebo volno."
     )
-    assert "Pro plnou zátěž: readiness aspoň 70." in b.message.body
+    assert "Pro plnou zátěž: readiness aspoň 70." in b.body
 
 
-def test_render_new_alert_adds_warning_to_title():
+def test_render_alert_adds_warning_to_title():
     data = garmin_data(snapshot=snapshot(resting_hr={"today": 60, "avg_7d": 50}))
-    b = build_briefing(DAY, data, [], {})
+    b = build_briefing(DAY, data, [])
     assert b.verdict == "green"
-    assert b.message.title == "\U0001f7e2 \u26a0\ufe0f ZELENÁ · ranní briefing 7. 10."
-    known = {"resting_hr_elevated": {"value": 1, "evaluated_on": YESTERDAY, "fired_on": YESTERDAY}}
-    quiet = build_briefing(DAY, data, [], known)
-    assert quiet.message.title == GREEN_TITLE
+    assert b.title == "\U0001f7e2 \u26a0\ufe0f ZELENÁ · ranní briefing 7. 10."
+    assert build_briefing(DAY, garmin_data(), []).title == GREEN_TITLE  # no alert holds: no warning sign
 
 
 def test_render_alert_texts_exact():
@@ -553,7 +517,7 @@ def test_render_alert_texts_exact():
             ]
         ),
     )
-    text = build_briefing(DAY, data, [], {}).message.body
+    text = build_briefing(DAY, data, []).body
     tail = text.split("Upozornění:\n")[1].splitlines()
     assert tail == [
         "- HRV pod baseline 3 noci po sobě.",
@@ -569,7 +533,7 @@ def test_render_acwr_without_ratio_and_word_variants():
         ts: dict[str, Any] = {"acwr_status": status}
         if ratio is not None:
             ts["acwr_ratio"] = ratio
-        text = build_briefing(DAY, garmin_data(snapshot=snapshot(training_status=ts)), [], {}).message.body
+        text = build_briefing(DAY, garmin_data(snapshot=snapshot(training_status=ts)), []).body
         return [line for line in text.splitlines() if "zátěže" in line]
 
     assert alert_line("HIGH") == ["- Poměr akutní a chronické zátěže je mimo optimální rozsah Garminu (vysoký)."]
@@ -587,7 +551,7 @@ def test_render_hrv_variants():
         days = days_range(date(2026, 10, 1), date(2026, 10, 7), 60)
         for offset in range(nights):
             days[f"2026-10-0{7 - offset}"] = 40
-        text = build_briefing(DAY, garmin_data(snapshot=snap, hrv_trend=trend(days)), [], {}).message.body
+        text = build_briefing(DAY, garmin_data(snapshot=snap, hrv_trend=trend(days)), []).body
         return next(ln for ln in text.splitlines() if ln.startswith("HRV"))
 
     assert line(48, [52], 0) == "HRV: 48 ms, baseline od 52 ms, pod baseline (žlutá)"
@@ -598,7 +562,7 @@ def test_render_hrv_variants():
     assert line(45, [52, 68], 1) == "HRV: 45 ms, baseline 52–68 ms, pod baseline 1 noc po sobě (žlutá)"
     # unknown streak (no trend entry for today): only "pod baseline"
     snap = snapshot(hrv={"last_night_avg_ms": 45, "baseline_balanced_ms": [52, 68]})
-    text = build_briefing(DAY, garmin_data(snapshot=snap, hrv_trend=None), [], {}).message.body
+    text = build_briefing(DAY, garmin_data(snapshot=snap, hrv_trend=None), []).body
     assert "HRV: 45 ms, baseline 52–68 ms, pod baseline (žlutá)" in text.splitlines()
     assert "Pro plnou zátěž: HRV zpět aspoň na 52 ms." in text
 
@@ -608,7 +572,7 @@ def session(**fields: Any) -> dict[str, Any]:
 
 
 def plan_lines(sessions, data=None):
-    text = build_briefing(DAY, data or garmin_data(), sessions, {}).message.body
+    text = build_briefing(DAY, data or garmin_data(), sessions).body
     return text.split("\n")[5:]
 
 
@@ -658,35 +622,33 @@ def test_render_plan_variants():
 
 def test_render_sleep_without_score():
     snap = snapshot(sleep={"duration_h": 8})
-    text = build_briefing(DAY, garmin_data(snapshot=snap), [], {}).message.body
+    text = build_briefing(DAY, garmin_data(snapshot=snap), []).body
     assert "Spánek: 8 h 00 min (zelená)" in text.splitlines()
 
 
-def test_missing_baseline_is_named_and_does_not_wait():
+def test_missing_baseline_is_named():
     snap = snapshot(hrv={"last_night_avg_ms": 62})
-    b = build_briefing(DAY, garmin_data(snapshot=snap), [], {})
-    assert b.waiting is False and b.verdict == "yellow" and b.payload["missing"] == ["hrv"]
-    lines = b.message.body.splitlines()
+    b = build_briefing(DAY, garmin_data(snapshot=snap), [])
+    assert b.verdict == "yellow" and b.payload["missing"] == ["hrv"]
+    lines = b.body.splitlines()
     assert "HRV: chybí" in lines
     assert (
         "Chybí: HRV baseline (Garmin ji počítá až po zhruba 3 týdnech nošení hodinek). "
         "Bez těchto dat nemůže být verdikt zelený."
     ) in lines
-    # no night value at all: still waiting and still called "HRV"
-    nothing = build_briefing(DAY, garmin_data(snapshot=snapshot(hrv=None)), [], {})
-    assert nothing.waiting is True and "Chybí: HRV (" in nothing.message.body
-    # a baseline without last night's value is not "night present": still waiting, still called "HRV"
+    # no night value at all: called "HRV"
+    nothing = build_briefing(DAY, garmin_data(snapshot=snapshot(hrv=None)), [])
+    assert "Chybí: HRV (" in nothing.body
+    # a baseline without last night's value is not "night present": still called "HRV"
     only_baseline = build_briefing(
-        DAY, garmin_data(snapshot=snapshot(hrv={"baseline_balanced_ms": [52, 68]})), [], {}
+        DAY, garmin_data(snapshot=snapshot(hrv={"baseline_balanced_ms": [52, 68]})), []
     )
-    assert only_baseline.waiting is True and "Chybí: HRV (" in only_baseline.message.body
-    # an unavailable HRV section waits too
-    assert build_briefing(DAY, garmin_data(snapshot=snapshot(hrv={"available": False})), [], {}).waiting is True
+    assert "Chybí: HRV (" in only_baseline.body
 
 
 def test_render_missing_reason():
     def reason(data):
-        text = build_briefing(DAY, data, [], {}).message.body
+        text = build_briefing(DAY, data, []).body
         return next(ln for ln in text.splitlines() if ln.startswith("Chybí:"))
 
     sync = reason(garmin_data(snapshot=snapshot(sleep=None)))
@@ -697,7 +659,7 @@ def test_render_missing_reason():
     # the coach has no garmin-mcp token: its own configuration problem, not a Garmin login
     no_token = garmin_data(auth=None, snapshot=None, hrv_trend=None, scheduled=None, credentials_missing=True)
     assert "(chybí interní token pro garmin-mcp (secrets/garmin_readonly_token))" in reason(no_token)
-    assert build_briefing(DAY, no_token, [], {}).payload["garmin"]["auth"] == "no_credentials"
+    assert build_briefing(DAY, no_token, []).payload["garmin"]["auth"] == "no_credentials"
     assert alert_conditions(DAY, no_token, None)["garmin_auth"] is None
     # last night's HRV is there but Garmin has no baseline yet
     assert reason(garmin_data(snapshot=snapshot(hrv={"last_night_avg_ms": 62}))) == (
@@ -713,49 +675,40 @@ def test_render_missing_reason():
     # all four names, in order
     assert reason(garmin_data(snapshot={})).startswith("Chybí: readiness, HRV, spánek, Body Battery (")
     # a green verdict never carries a "Chybí" line
-    assert "Chybí" not in build_briefing(DAY, garmin_data(), [], {}).message.body
+    assert "Chybí" not in build_briefing(DAY, garmin_data(), []).body
 
 
-def test_missing_data_never_green_and_waiting_flag():
-    no_sleep = build_briefing(DAY, garmin_data(snapshot=snapshot(sleep=None)), [], {})
-    assert (no_sleep.verdict, no_sleep.waiting) == ("yellow", True)
-    no_hrv = build_briefing(DAY, garmin_data(snapshot=snapshot(hrv=None)), [], {})
-    assert (no_hrv.verdict, no_hrv.waiting) == ("yellow", True)
-    no_battery = build_briefing(DAY, garmin_data(snapshot=snapshot(body_battery=None)), [], {})
-    assert (no_battery.verdict, no_battery.waiting) == ("yellow", False)
-    no_readiness = build_briefing(DAY, garmin_data(snapshot=snapshot(readiness=None)), [], {})
-    assert (no_readiness.verdict, no_readiness.waiting) == ("yellow", False)
-    # an auth problem never waits, even with sleep and HRV missing
-    auth = build_briefing(DAY, garmin_data(auth="missing", snapshot=None), [], {})
-    assert (auth.verdict, auth.waiting) == ("yellow", False)
-    # garmin-mcp unreachable keeps waiting (transient)
-    down = build_briefing(DAY, garmin_data(auth=None, snapshot=None, hrv_trend=None, scheduled=None), [], {})
-    assert down.waiting is True
+def test_missing_data_never_green():
+    for missing in ("sleep", "hrv", "body_battery", "readiness"):
+        b = build_briefing(DAY, garmin_data(snapshot=snapshot(**{missing: None})), [])
+        assert (b.verdict, b.payload["missing"]) == ("yellow", [missing])
+    auth = build_briefing(DAY, garmin_data(auth="missing", snapshot=None), [])
+    assert auth.verdict == "yellow"
+    down = build_briefing(DAY, garmin_data(auth=None, snapshot=None, hrv_trend=None, scheduled=None), [])
+    assert down.verdict == "yellow"
     assert down.payload["garmin"]["auth"] == "unreachable"
 
 
 def test_message_byte_limit():
     big = [session(description="x" * 120, status="planned") for _ in range(30)]
-    b = build_briefing(DAY, garmin_data(), big, {})
-    text = b.message.text
-    assert len(text.encode()) <= 4000 and b.message.body.endswith("…")
+    b = build_briefing(DAY, garmin_data(), big)
+    text = b.text
+    assert len(text.encode()) <= 4000 and b.body.endswith("…")
     assert text.startswith(GREEN_TITLE + "\n\n")
     # 2-byte characters: the cut lands inside a character and is dropped, the result still decodes
     wide = [session(description="é" * 120, status="planned") for _ in range(30)]
-    b = build_briefing(DAY, garmin_data(), wide, {})
-    text = b.message.text
-    assert len(text.encode()) <= 4000 and b.message.body.endswith("…")
+    b = build_briefing(DAY, garmin_data(), wide)
+    text = b.text
+    assert len(text.encode()) <= 4000 and b.body.endswith("…")
     assert text.startswith(GREEN_TITLE + "\n\n")
     assert "�" not in text
-    # A new alert adds the warning sign to the title (7 more bytes); the limit still covers the whole text.
-    alerting = build_briefing(
-        DAY, garmin_data(snapshot=snapshot(resting_hr={"today": 60, "avg_7d": 50})), big, {}
-    )
-    text = alerting.message.text
-    assert len(text.encode()) <= 4000 and alerting.message.body.endswith("…")
+    # An alert adds the warning sign to the title (7 more bytes); the limit still covers the whole text.
+    alerting = build_briefing(DAY, garmin_data(snapshot=snapshot(resting_hr={"today": 60, "avg_7d": 50})), big)
+    text = alerting.text
+    assert len(text.encode()) <= 4000 and alerting.body.endswith("…")
     assert text.startswith("\U0001f7e2 \u26a0\ufe0f ")
-    small = build_briefing(DAY, garmin_data(), [session()], {})
-    assert not small.message.body.endswith("…")
+    small = build_briefing(DAY, garmin_data(), [session()])
+    assert not small.body.endswith("…")
 
 
 def test_nights_plural():
@@ -764,7 +717,7 @@ def test_nights_plural():
 
 
 def test_build_briefing_payload_shape():
-    b = build_briefing(DAY, garmin_data(), [], {})
+    b = build_briefing(DAY, garmin_data(), [])
     assert list(b.payload) == [
         "date",
         "verdict",
@@ -774,7 +727,7 @@ def test_build_briefing_payload_shape():
         "garmin_today",
         "alerts",
         "garmin",
-        "push",
+        "text",
     ]
     assert [a["key"] for a in b.payload["alerts"]] == list(ALERT_KEYS)
     assert b.payload["criteria"]["hrv"] == {
@@ -784,10 +737,10 @@ def test_build_briefing_payload_shape():
         "nights_below": 0,
     }
     assert b.payload["garmin"]["auth"] == "ok"
-    # all conditions known and false: updates carry every key with (False, False)
-    assert b.alert_updates == dict.fromkeys([k for k in ALERT_KEYS if k not in LOAD_ALERTS], (False, False))
-    unknown = build_briefing(DAY, garmin_data(auth=None, snapshot=None, hrv_trend=None, scheduled=None), [], {})
-    assert unknown.alert_updates == {"missed_planned_session": (False, False)}
+    # all Garmin and plan conditions known and false; the load alerts are unknown without signals
+    assert holds(b) == {k: (None if k in LOAD_ALERTS else False) for k in ALERT_KEYS}
+    unknown = build_briefing(DAY, garmin_data(auth=None, snapshot=None, hrv_trend=None, scheduled=None), [])
+    assert holds(unknown)["missed_planned_session"] is False
     # the new condition reads the coach store, not Garmin, so it is known even when Garmin is not
     assert all(a["holds"] is None for a in unknown.payload["alerts"] if a["key"] != "missed_planned_session")
 
@@ -808,7 +761,7 @@ def ds(local: str) -> dict[str, Any]:
 
 
 def missing_line(data, language="cs"):
-    text = _build_briefing(DAY, data, [], {}, language=language).message.body
+    text = _build_briefing(DAY, data, [], language=language).body
     return next(ln for ln in text.splitlines() if ln.startswith(("Chybí:", "Missing:")))
 
 
@@ -901,40 +854,37 @@ def test_a_held_back_condition_that_does_not_hold_is_unknown_too():
     held = conditions(device=ds("2026-10-06T21:40"), yesterday_sessions=sessions, scheduled=done)
     assert held["missed_workout"] is None and held["missed_planned_session"] is None
     held_data = garmin_data(device=ds("2026-10-06T21:40"), scheduled=done)
-    b = build_briefing(DAY, held_data, [], {}, yesterday_sessions=sessions)
-    assert "missed_workout" not in b.alert_updates and "missed_planned_session" not in b.alert_updates
+    b = build_briefing(DAY, held_data, [], yesterday_sessions=sessions)
+    assert holds(b)["missed_workout"] is None and holds(b)["missed_planned_session"] is None
     synced_data = garmin_data(device=ds("2026-10-07T06:00"), scheduled=done)
-    synced = build_briefing(DAY, synced_data, [], {}, yesterday_sessions=sessions)
-    assert synced.alert_updates["missed_workout"] == (False, False)
-    assert synced.alert_updates["missed_planned_session"] == (False, False)
+    synced = build_briefing(DAY, synced_data, [], yesterday_sessions=sessions)
+    assert holds(synced)["missed_workout"] is False and holds(synced)["missed_planned_session"] is False
 
 
 def test_a_held_back_briefing_shows_neither_alert_but_the_sync_time():
     data = garmin_data(device=ds("2026-10-06T21:40"), snapshot=NO_SLEEP, **MISSED)
-    b = build_briefing(DAY, data, [], {}, yesterday_sessions=[ys(result="no_activity")])
-    assert "Včera" not in b.message.body and "Upozornění" not in b.message.body
+    b = build_briefing(DAY, data, [], yesterday_sessions=[ys(result="no_activity")])
+    assert "Včera" not in b.body and "Upozornění" not in b.body
     for key in ("missed_workout", "missed_planned_session"):
-        assert next(a for a in b.payload["alerts"] if a["key"] == key) == {"key": key, "holds": None, "new": False}
-    assert "(poslední synchronizace s Garminem: včera 21:40)" in b.message.body
+        assert next(a for a in b.payload["alerts"] if a["key"] == key) == {"key": key, "holds": None}
+    assert "(poslední synchronizace s Garminem: včera 21:40)" in b.body
     synced = garmin_data(device=ds("2026-10-07T06:58"), snapshot=NO_SLEEP, **MISSED)
-    shown = build_briefing(DAY, synced, [], {}, yesterday_sessions=[ys(result="no_activity")]).message.body
+    shown = build_briefing(DAY, synced, [], yesterday_sessions=[ys(result="no_activity")]).body
     assert "Včera naplánovaný trénink nebyl splněn: Tempo 10 km." in shown
     assert "Včera v plánu bez aktivity v Garminu" in shown
 
 
-def test_the_hold_back_is_not_repeated_the_next_morning():
-    # day 1: the watch last synced before midnight, so nothing is reported and nothing is recorded
-    day1 = build_briefing(DAY, garmin_data(device=ds("2026-10-06T21:40"), **MISSED), [], {},
+def test_the_day_after_a_hold_back_lists_its_own_yesterday():
+    # day 1: the watch last synced before midnight, so both conditions are unknown
+    day1 = build_briefing(DAY, garmin_data(device=ds("2026-10-06T21:40"), **MISSED), [],
                           yesterday_sessions=[ys(result="no_activity")])
-    assert "missed_workout" not in day1.alert_updates and "missed_planned_session" not in day1.alert_updates
-    # day 2: a sync after midnight; the events of its own yesterday fire (events, not states)
+    assert holds(day1)["missed_workout"] is None and holds(day1)["missed_planned_session"] is None
+    # day 2: a sync after midnight; the events of its own yesterday are listed
     day2 = DAY + timedelta(days=1)
-    rows = {"missed_workout": {"value": 1, "evaluated_on": YESTERDAY, "fired_on": YESTERDAY}}
     sched = scheduled([{"date": DAY.isoformat(), "name": "Tempo 10 km", "completed": False}])
     data = garmin_data(device=ds("2026-10-08T06:10"), scheduled=sched)
-    b = _build_briefing(day2, data, [], rows, yesterday_sessions=[ys(result="no_activity")], language="cs")
-    fired = {a["key"]: a["new"] for a in b.payload["alerts"]}
-    assert fired["missed_workout"] is True and fired["missed_planned_session"] is True
+    b = _build_briefing(day2, data, [], yesterday_sessions=[ys(result="no_activity")], language="cs")
+    assert holds(b)["missed_workout"] is True and holds(b)["missed_planned_session"] is True
 
 
 STALE_LINE = (
@@ -948,9 +898,9 @@ SYNCED_0658 = device_status("2026-10-07T04:58:12Z", "2026-10-07T06:58")
 def alert_lines(device, checked_at, sessions=None, language="cs"):
     sessions = sessions if sessions is not None else [ys(result="no_activity")]
     b = _build_briefing(
-        DAY, garmin_data(device=device), [], {}, yesterday_sessions=sessions, checked_at=checked_at, language=language
+        DAY, garmin_data(device=device), [], yesterday_sessions=sessions, checked_at=checked_at, language=language
     )
-    return b.message.body.splitlines()
+    return b.body.splitlines()
 
 
 def test_a_check_that_ran_before_the_last_sync_is_labelled_stale():
@@ -986,12 +936,11 @@ def test_the_stale_label_only_touches_the_missed_session_line():
         DAY,
         garmin_data(device=SYNCED_0658, **MISSED),
         [],
-        {},
         yesterday_sessions=sessions,
         checked_at={1: "2026-10-07T01:30:00+00:00"},
         language="cs",
     )
-    lines = b.message.body.splitlines()
+    lines = b.body.splitlines()
     assert "- Včera naplánovaný trénink nebyl splněn: Tempo 10 km." in lines and STALE_LINE in lines
 
 
@@ -1028,13 +977,12 @@ def test_missed_check_predates_sync_unit():
 
 @pytest.mark.parametrize("lang", ["en", "cs"])
 def test_load_alerts_render_numbers_and_goal(lang):
-    plain = _build_briefing(DAY, garmin_data(), [], {}, language=lang)
-    b = _build_briefing(DAY, garmin_data(), [], {}, language=lang, load=W45_SIGNALS)
-    assert tuple(b.message.body.splitlines()[-2:]) == W45_LINES[lang]
-    assert "\u26a0\ufe0f" in b.message.title
+    plain = _build_briefing(DAY, garmin_data(), [], language=lang)
+    b = _build_briefing(DAY, garmin_data(), [], language=lang, load=W45_SIGNALS)
+    assert tuple(b.body.splitlines()[-2:]) == W45_LINES[lang]
+    assert "\u26a0\ufe0f" in b.title
     assert b.verdict == plain.verdict
-    assert b.alert_updates["detraining"] == b.alert_updates["load_spike"] == (True, True)
-    assert [a["new"] for a in b.payload["alerts"] if a["key"] in LOAD_ALERTS] == [True, True]
+    assert [a["holds"] for a in b.payload["alerts"] if a["key"] in LOAD_ALERTS] == [True, True]
 
 
 _DETRAINING_HEAD = {
@@ -1058,37 +1006,30 @@ _RUNNING_REASON = {
 ])
 def test_detraining_line_names_only_the_condition_that_held(lang, history, reason):
     signals = load_signals(w45_history(**history), [W45_GOAL], W45_DAY)
-    b = _build_briefing(DAY, garmin_data(), [], {}, language=lang, load=signals)
-    assert b.message.body.splitlines()[-2] == _DETRAINING_HEAD[lang] + reason[lang] + "."
+    b = _build_briefing(DAY, garmin_data(), [], language=lang, load=signals)
+    assert b.body.splitlines()[-2] == _DETRAINING_HEAD[lang] + reason[lang] + "."
 
 
 @pytest.mark.parametrize("lang", ["en", "cs"])
 def test_detraining_line_without_goal_target_has_no_empty_brackets(lang):
     goal = {**W45_GOAL, "target_value": None, "target_date": None}
-    b = _build_briefing(DAY, garmin_data(), [], {}, language=lang, load=load_signals(w45_history(), [goal], W45_DAY))
-    line = [line for line in b.message.body.splitlines() if "Run a marathon" in line][0]
+    b = _build_briefing(DAY, garmin_data(), [], language=lang, load=load_signals(w45_history(), [goal], W45_DAY))
+    line = [line for line in b.body.splitlines() if "Run a marathon" in line][0]
     assert "()" not in line
     assert line.startswith({"en": '- Endurance training is fading while you work toward "Run a marathon": ',
                             "cs": "- Vytrvalostní trénink upadá, přestože máš cíl \u201eRun a marathon\u201c: "}[lang])  # fmt: skip
 
 
-@pytest.mark.parametrize(("row", "new"), [
-    ({"value": 1, "evaluated_on": YESTERDAY, "fired_on": YESTERDAY}, False),
-    ({"value": 0, "evaluated_on": YESTERDAY, "fired_on": None}, True),
-    ({"value": 1, "evaluated_on": YESTERDAY, "fired_on": DAY.isoformat()}, True),  # fired today: a restart
-])
-def test_load_alerts_are_states(row, new):
-    rows = {"detraining": row, "load_spike": row}
-    b = _build_briefing(DAY, garmin_data(), [], rows, language="en", load=W45_SIGNALS)
-    assert {a["key"]: a["new"] for a in b.payload["alerts"] if a["key"] in LOAD_ALERTS} == dict.fromkeys(LOAD_ALERTS, new)
+def test_load_alerts_are_listed_only_while_they_hold():
+    quiet = _build_briefing(DAY, garmin_data(), [], language="en", load=QUIET_SIGNALS)
+    assert [a["holds"] for a in quiet.payload["alerts"] if a["key"] in LOAD_ALERTS] == [False, False]
     for line in W45_LINES["en"]:
-        assert (line in b.message.body) is new
+        assert line not in quiet.body
 
 
 def test_load_alerts_unknown_without_signals():
-    b = build_briefing(DAY, garmin_data(), [], {})
+    b = build_briefing(DAY, garmin_data(), [])
     assert [a["holds"] for a in b.payload["alerts"] if a["key"] in LOAD_ALERTS] == [None, None]
-    assert not LOAD_ALERTS & set(b.alert_updates)
-    empty = build_briefing(DAY, garmin_data(), [], {}, load=load_signals(FakeHistory(), [], DAY))
-    assert empty.alert_updates["detraining"] == (False, False)  # no goal: known false
-    assert "load_spike" not in empty.alert_updates  # no Hevy coverage: unknown
+    empty = build_briefing(DAY, garmin_data(), [], load=load_signals(FakeHistory(), [], DAY))
+    assert holds(empty)["detraining"] is False  # no goal: known false
+    assert holds(empty)["load_spike"] is None  # no Hevy coverage: unknown

@@ -13,7 +13,7 @@ trap 'rm -rf "$WORK"' EXIT
 FAILED=0
 
 FUNCS=(ensure_dir write_secret has_secret new_backend_token cmd_backend_tokens
-       ensure_backend_tokens ensure_garmin_readonly_token cmd_all show_telegram_chat_ids ensure_gateway_image)
+       ensure_backend_tokens ensure_garmin_readonly_token cmd_all cmd_ntfy_token ensure_gateway_image)
 for f in "${FUNCS[@]}"; do
   # One function per name: a one-line function ends on its own line, a block at the next "}" line.
   body="$(awk -v f="$f" 'p == 0 && index($0, f "() {") == 1 { p = 1; print; if ($0 ~ /}[ \t]*$/) p = 0; next }
@@ -44,7 +44,6 @@ run_case() {
     warn() { printf 'WARN %s\n' "$*" >> "$LOG"; }
     die() { printf 'DIE %s\n' "$*" >> "$LOG"; exit 3; }
     require_env() { :; }
-    ensure_telegram_token() { :; }
     cmd_fix_perms() { :; }
     cmd_ts_authkey() { printf 'PROMPT ts\n' >> "$LOG"; }
     cmd_hevy_key() { printf 'PROMPT hevy\n' >> "$LOG"; }
@@ -128,25 +127,40 @@ run_case gw-fail ": > \"\$CASE/compose_fail\"" "ensure_gateway_image"
 check "exit 3 with the message" '[[ $(cat "$CASE/rc") == 3 ]] && logged "DIE Cannot read the gateway image from docker-compose.yml."'
 check "no docker, no compose call" '[[ $(log_count DOCKER) == 0 && $(log_count DC) == 0 ]]'
 
-# show_telegram_chat_ids with a stubbed Bot API: TG holds "<HTTP status> <reply body>".
-TG_STUB='wait_enter() { :; }; telegram_api() { printf "%s" "${TG#* }" > "$3"; printf "%s" "${TG%% *}"; }'
-CHAT_HINT='INFO With two-way Telegram on, coach-mcp reads your messages first: docker compose stop coach-mcp, then run this again.'
-NO_CHAT='WARN No private chat with the bot found (HTTP %s). Message the bot and run scripts/setup-secrets.sh telegram-chat-id.'
+# cmd_ntfy_token with a stubbed prompt: TYPED holds what the operator types. The real NTFY_TOKEN_RE comes from
+# scripts/lib.sh (one line, taken as text: lib.sh itself is never sourced here).
+NTFY_RE_LINE="$(grep -E "^NTFY_TOKEN_RE='[^']*'\$" "$(dirname "$SCRIPT")/lib.sh")" \
+  || { echo "FAIL NTFY_TOKEN_RE not found in lib.sh"; exit 1; }
+NTFY_STUB="$NTFY_RE_LINE; read_hidden() { printf '%s' \"\$TYPED\"; }"
+NTFY_DIE='DIE This does not look like an access token (letters, digits and ._~+/=- only). Nothing was saved.'
 
-echo "[telegram-chat-id: a private chat is listed, without the two-way hint]"
-run_case chat-found "$TG_STUB; TG='200 {\"ok\":true,\"result\":[{\"update_id\":1,\"message\":{\"chat\":{\"id\":123456789,\"type\":\"private\",\"first_name\":\"A\"}}}]}'" \
-  "show_telegram_chat_ids fake-token > \"\$LOG.out\""
-check "the chat id is printed" 'grep -qxF "  123456789 (A)" "$CASE/log.out" && logged "OK Private chats with the bot (chat id and name):"'
-check "no hint" '[[ $(log_count "INFO With two-way") == 0 && $(log_count WARN) == 0 ]]'
+echo "[ntfy-token: a token is stored like every other secret, nothing is recreated]"
+run_case ntfy-ok "$NTFY_STUB; TYPED=tk_fake_token_000" "cmd_ntfy_token"
+check "exit 0, stored with mode 640" '[[ $(cat "$CASE/rc") == 0 && "$(S ntfy_token)" == tk_fake_token_000 ]] && mode_is ntfy_token 640'
+check "saved line, no recreate, no docker" 'logged "OK Saved: secrets/ntfy_token" && [[ $(log_count RECREATE) == 0 && $(log_count DOCKER) == 0 && $(log_count DC) == 0 ]]'
+check "the token is not in the log" '! grep -qF tk_fake_token_000 "$CASE/log"'
 
-echo "[telegram-chat-id: nothing found, the hint names the running two-way bot]"
-run_case chat-empty "$TG_STUB; TG='200 {\"ok\":true,\"result\":[]}'" "show_telegram_chat_ids fake-token"
-check "warning and hint" 'logged "$(printf "$NO_CHAT" 200)" && logged "$CHAT_HINT" && logged "INFO Afterwards: docker compose start coach-mcp."'
-check "exit 0" '[[ "$(cat "$CASE/rc")" == 0 ]]'
+echo "[ntfy-token: a new token replaces the old one]"
+run_case ntfy-rotate "$NTFY_STUB; put ntfy_token tk_fake_old_000; TYPED=tk_fake_token_000" "cmd_ntfy_token"
+check "replaced" '[[ $(cat "$CASE/rc") == 0 && "$(S ntfy_token)" == tk_fake_token_000 ]]'
 
-echo "[telegram-chat-id: a second getUpdates consumer is refused]"
-run_case chat-conflict "$TG_STUB; TG='409 {\"ok\":false,\"error_code\":409}'" "show_telegram_chat_ids fake-token"
-check "warning with the status and the hint" 'logged "$(printf "$NO_CHAT" 409)" && logged "$CHAT_HINT"'
+echo "[ntfy-token: an empty or malformed token is refused, nothing is stored]"
+i=0
+for typed in '' 'tk fake' $'tk\tfake' 'tk"fake' 'tk\fake' $'tk\x01fake' "$(printf 'A%.0s' $(seq 1 257))"; do
+  i=$((i + 1))
+  export TYPED_CASE="$typed"
+  run_case "ntfy-bad-$i" "$NTFY_STUB; TYPED=\"\$TYPED_CASE\"" "cmd_ntfy_token"
+  check "row $i: exit 3 with the message, no file" '[[ $(cat "$CASE/rc") == 3 ]] && logged "$NTFY_DIE" && [[ ! -e "$CASE/secrets/ntfy_token" ]]'
+  check "row $i: the typed value is not in the log" '[[ -z "$typed" ]] || ! grep -qF -- "$typed" "$CASE/log"'
+done
+run_case ntfy-bad-keep "$NTFY_STUB; put ntfy_token tk_fake_old_000; TYPED='tk fake'" "cmd_ntfy_token"
+check "a refused token leaves the stored one" '[[ $(cat "$CASE/rc") == 3 && "$(S ntfy_token)" == tk_fake_old_000 ]]'
+run_case ntfy-max "$NTFY_STUB; TYPED=$(printf 'A%.0s' $(seq 1 256))" "cmd_ntfy_token"
+check "256 characters are accepted" '[[ $(cat "$CASE/rc") == 0 ]] && [[ "$(S ntfy_token | tr -d "\n" | wc -c | tr -d " ")" == 256 ]]'
+
+echo "[no Telegram left in setup-secrets.sh (static)]"
+check "no telegram subcommand, function or placeholder" '! grep -qi telegram "$SCRIPT"'
+check "the usage block ends at the last header line" '[[ "$(sed -n 15p "$SCRIPT")" == "# logged or passed on a command line." && "$(sed -n 16p "$SCRIPT")" != "#"* ]] && grep -qF "sed -n '"'"'2,15p'"'"'" "$SCRIPT"'
 
 echo
 if [[ $FAILED == 0 ]]; then echo "SETUP-SECRETS OK"; else echo "SETUP-SECRETS FAILED"; exit 1; fi

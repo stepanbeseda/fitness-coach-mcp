@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import datetime as dt
 import json
 import logging
 import re
@@ -41,7 +40,7 @@ from coach_mcp.store import HISTORY_COLUMNS, MIGRATIONS, Store
 
 TODAY = date(2026, 10, 7)
 START = local(TODAY, 3, 29)  # the first run happens after the 60 s start-up delay: 03:30:00
-AFTER_WINDOW = local(TODAY, 10, 0)  # outside 06:30-09:30
+AFTER_WINDOW = local(TODAY, 10, 0)
 ERROR_SECTION = {"error": "x"}
 
 SECTION_COLUMNS = {
@@ -780,46 +779,6 @@ async def test_snapshot_with_some_sections_in_error_is_stored(store):
 
 
 @pytest.mark.anyio
-async def test_pauses_in_the_briefing_window_and_resumes_at_cutoff(store):
-    source = FakeHistorySource()
-    job, clock = make_job(store, source, local(TODAY, 6, 28), history_backfill_days=30, history_call_delay_seconds=20)
-    delay = await run_first(job, clock)  # first run at 06:29:00
-    assert source.times == [local(TODAY, 6, 29, 0), local(TODAY, 6, 29, 20), local(TODAY, 6, 29, 40)]
-    assert clock.now() == local(TODAY, 6, 30, 0)  # the third pause for the next call ended inside the window
-    assert clock.now() + timedelta(seconds=delay) == local(TODAY, 9, 30)
-    await next_run(job, clock, delay)
-    assert source.times[3] == local(TODAY, 9, 30, 0)
-    assert all(not (local(TODAY, 6, 30) <= t < local(TODAY, 9, 30)) for t in source.times)
-    assert len(source.calls) > 4
-
-
-@pytest.mark.anyio
-async def test_a_start_inside_the_window_makes_no_call_and_no_auth_check(store):
-    source = FakeHistorySource()
-    job, clock = make_job(store, source, local(TODAY, 6, 29, 30), history_backfill_days=30)
-    delay = await run_first(job, clock)  # first run at 06:30:30
-    assert source.calls == [] and source.auth_checks == 0
-    assert clock.now() + timedelta(seconds=delay) == local(TODAY, 9, 30)
-    await next_run(job, clock, delay)
-    assert source.auth_checks == 1 and source.times[0] == local(TODAY, 9, 30)
-
-
-@pytest.mark.anyio
-async def test_the_window_follows_the_configured_briefing_times(store):
-    source = FakeHistorySource()
-    job, clock = make_job(
-        store,
-        source,
-        local(TODAY, 7, 59),
-        history_backfill_days=3,
-        briefing_time=dt.time(8, 0),
-        briefing_cutoff=dt.time(8, 30),
-    )
-    await run_first(job, clock)  # 08:00:00 is inside
-    assert source.calls == []
-
-
-@pytest.mark.anyio
 async def test_startup_runs_after_60_seconds_then_waits_for_history_time(store):
     source = FakeHistorySource()
     job, clock = make_job(store, source, local(TODAY, 14, 0), history_backfill_days=1)
@@ -954,7 +913,7 @@ async def test_backfill_completes_after_outage_runs(store):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("stop", ["service_error", "rate_limited", "paused"])
+@pytest.mark.parametrize("stop", ["service_error", "rate_limited"])
 async def test_outage_mid_run_charges_nothing(store, stop):
     good = date(2026, 9, 29)
     back = {"on": False}
@@ -976,29 +935,12 @@ async def test_outage_mid_run_charges_nothing(store, stop):
             return ("rate_limited", None) if day == date(2026, 10, 2) else ("error", None)
 
         start, window = AFTER_WINDOW, 8
-    else:
-        good = date(2026, 10, 3)
-
-        def recovery(day: date, index: int):
-            return healthy(day) if back["on"] else ("error", None)
-
-        start, window = local(TODAY, 6, 27), 4
     seed_known_good(store, good)
     source = FakeHistorySource(recovery=recovery)
-    delay_seconds = 30 if stop == "paused" else 20
-    job, clock = make_job(
-        store, source, start, history_backfill_days=window, history_call_delay_seconds=delay_seconds
-    )
+    job, clock = make_job(store, source, start, history_backfill_days=window, history_call_delay_seconds=20)
     delay = await run_first(job, clock)
 
-    if stop == "paused":
-        assert source.times == [local(TODAY, 6, 28, s) for s in (0, 30)] + [
-            local(TODAY, 6, 29, s) for s in (0, 30)
-        ]  # the probe's paced call reached 06:30:00: paused, the call itself was not made
-        assert clock.now() == local(TODAY, 6, 30, 0)
-        assert clock.now() + timedelta(seconds=delay) == local(TODAY, 9, 30)
-        assert good not in source.snapshot_days
-    elif stop == "service_error":
+    if stop == "service_error":
         assert delay == 3600.0
         assert source.snapshot_days == [date(2026, 10, n) for n in (6, 5, 4, 3, 2, 5)]  # the last one is the probe
     else:
@@ -1241,46 +1183,6 @@ async def test_run_log_counts_given_up_days(store, caplog):
     (record,) = history_lines(caplog)
     assert record.getMessage().startswith("history status=done fetched=0 failed=0 pending=0 given_up=2 ms=")
     assert "2026" not in record.getMessage()
-
-
-@pytest.mark.anyio
-async def test_history_time_inside_window_runs_at_cutoff_with_one_warning(store, caplog):
-    caplog.set_level(logging.INFO, logger="coach_mcp.history")
-    source = FakeHistorySource()
-    # 07:00 is inside the default briefing window 06:30-09:30; nothing refuses it, the run waits for the cutoff.
-    await run_job(
-        store,
-        source,
-        local(TODAY, 5, 0),
-        settings_overrides={"history_time": dt.time(7, 0), "history_backfill_days": 2},
-        stop_when=lambda: len(source.calls) >= 4,
-    )
-    warnings = [r for r in history_lines(caplog) if "config_warning" in r.getMessage()]
-    assert [(r.levelno, r.getMessage()) for r in warnings] == [
-        (logging.WARNING, "history status=config_warning reason=time_in_briefing_window")
-    ]
-    assert len(source.calls) == 4 and source.times[:3] == [local(TODAY, 5, 1, s) for s in (0, 15, 30)]
-    # the run due at 2026-10-08 07:00 is paused: its first call is at the cutoff, none inside the window
-    assert source.times[3] == local(date(2026, 10, 8), 9, 30)
-    assert all(not (local(d, 6, 30) <= t < local(d, 9, 30)) for t in source.times for d in (TODAY, date(2026, 10, 8)))
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("history_time", "warns"),
-    [("03:30", False), ("06:29", False), ("06:30", True), ("09:29", True), ("09:30", False)],
-)
-async def test_config_warning_only_for_a_time_inside_the_window(store, caplog, history_time, warns):
-    caplog.set_level(logging.INFO, logger="coach_mcp.history")
-    await run_job(
-        store,
-        FakeHistorySource(),
-        AFTER_WINDOW,
-        settings_overrides={"history_time": dt.time.fromisoformat(history_time)},
-        max_sleeps=1,  # the warning comes before the loop; stop at the first sleep
-    )
-    lines = [r.getMessage() for r in history_lines(caplog) if "config_warning" in r.getMessage()]
-    assert lines == (["history status=config_warning reason=time_in_briefing_window"] if warns else [])
 
 
 # ------------------------------------------------------- strength (Hevy) part
@@ -1785,35 +1687,7 @@ async def test_shorter_backfill_keeps_covered_from_on_the_next_listing(store):
     assert state["synced_on"] == "2026-10-08" and state["covered_from"] == FIRST_DAY  # not moved to a later day
 
 
-@pytest.mark.anyio
-async def test_strength_pauses_in_the_briefing_window(store, caplog):
-    caplog.set_level(logging.INFO, logger="coach_mcp.history")
-    strength = FakeStrengthSource(events=pages_of([wo("W1")]))
-    job, clock = make_job(store, FakeHistorySource(), local(TODAY, 6, 29, 30), strength=strength, history_backfill_days=3)
-    delay = await run_first(job, clock)  # starts at 06:30:30, inside the window
-    assert strength.calls == []
-    assert strength_lines(caplog)[0].startswith("history status=paused part=strength")
-    assert clock.now() + timedelta(seconds=delay) == local(TODAY, 9, 30)
-    await next_run(job, clock, delay)
-    assert strength.times[0] >= local(TODAY, 9, 30) and len(strength.calls) == 2
-
-
-@pytest.mark.anyio
-async def test_strength_pause_mid_listing(store, caplog):
-    caplog.set_level(logging.INFO, logger="coach_mcp.history")
-    yesterday = date(2026, 10, 6)
-    seed_day(store, yesterday, fetched_on=TODAY, readiness=50)  # nothing for the Garmin part to do
-    seed_activities(store, yesterday, {}, fetched_on=TODAY)
-    strength = FakeStrengthSource(events=lambda page, since, index: ("ok", events_page(full_page(page), page)))
-    job, clock = make_job(store, FakeHistorySource(), local(TODAY, 6, 28, 50), strength=strength, history_backfill_days=1)
-    delay = await run_first(job, clock)  # 06:29:50: the first call is not paced, the pause before page 2 ends inside
-    assert strength.pages == [1]
-    assert strength_lines(caplog)[0].startswith("history status=paused part=strength workouts=10")
-    assert store.hevy_sync_state() is None and len(store.strength_workout_rows(None, TODAY)) == 10
-    assert clock.now() + timedelta(seconds=delay) == local(TODAY, 9, 30)
-
-
-_OUTCOMES = ["done", "partial", "paused", "rate_limited", "service_error", "auth", "unreachable", "no_credentials"]
+_OUTCOMES = ["done", "partial", "rate_limited", "service_error", "auth", "unreachable", "no_credentials"]
 
 
 def test_combined_outcome_table():
@@ -2364,7 +2238,7 @@ async def test_repair_call_error_is_held_and_charged_after_confirmation(store, t
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(("auth", "status"), [("missing", "auth"), ("error", "auth"), (None, "unreachable")])
-async def test_repair_only_run_checks_auth_and_the_window(store, auth, status):
+async def test_repair_only_run_checks_auth(store, auth, status):
     day = date(2026, 10, 1)
     seed_candidate(store, day)
     seed_window(store, date(2026, 9, 23), date(2026, 10, 6), skip=(day,))
@@ -2372,11 +2246,6 @@ async def test_repair_only_run_checks_auth_and_the_window(store, auth, status):
     job, clock = make_job(store, source, START, history_backfill_days=14)
     assert await job.run_once() == status
     assert source.calls == [] and source.auth_checks == 1
-
-    source = FakeHistorySource()
-    job, clock = make_job(store, source, local(TODAY, 6, 31), history_backfill_days=14)
-    assert await job.run_once() == "paused"
-    assert source.calls == [] and source.auth_checks == 0
 
     source = FakeHistorySource()
     job, clock = make_job(store, source, START, history_backfill_days=14)
@@ -2660,24 +2529,6 @@ async def test_predictions_unreachable_or_no_credentials_change_nothing(store, c
     assert store.prediction_sync_state() is None
     (line,) = prediction_lines(caplog)
     assert line.getMessage().startswith(f"history status={outcome} part=predictions days=0")
-
-
-@pytest.mark.anyio
-async def test_predictions_run_in_the_briefing_window_pause_until_the_cutoff(store, caplog):
-    caplog.set_level(logging.INFO, logger="coach_mcp.history")
-    yesterday = date(2026, 10, 6)
-    seed_day(store, yesterday, fetched_on=TODAY, readiness=50)
-    seed_activities(store, yesterday, {}, fetched_on=TODAY)  # the Garmin part has nothing to do
-    source = FakeHistorySource(predictions=two_days)
-    job, clock = make_job(store, source, local(TODAY, 6, 59), history_backfill_days=1, predictions=source)
-    delay = await run_first(job, clock)  # 07:00:00
-    assert source.calls == [] and source.auth_checks == 0
-    (line,) = prediction_lines(caplog)
-    assert line.levelno == logging.INFO and line.getMessage().startswith("history status=paused part=predictions days=0")
-    assert clock.now() + timedelta(seconds=delay) == local(TODAY, 9, 30)
-    await next_run(job, clock, delay)
-    assert source.times == [local(TODAY, 9, 30)] and source.prediction_ranges == [(yesterday, yesterday)]
-    assert store.prediction_sync_state() == {"covered_from": "2026-10-06", "synced_on": "2026-10-07"}
 
 
 @pytest.mark.anyio

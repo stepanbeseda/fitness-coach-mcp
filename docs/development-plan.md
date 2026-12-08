@@ -23,6 +23,9 @@ chapter and a table row; existing chapters are never rewritten, only the
   *Superseded on 2026-10-18 (PR 35):* three MCP backends, `hevy-mcp/`,
   `garmin-mcp/` and `coach-mcp/` (the coach memory server since PR 03),
   sit behind the gateway.
+  *Superseded on 2026-12-07 (Telegram removed, see "No push channel" below):*
+  both Telegram exceptions are gone; no health data leaves the owner's server
+  through a push channel.
 - **One way in.** Every MCP backend is reachable only through the gateway. A
   new backend means: a `[[backends]]` entry in `gateway/config.toml`, its own
   internal token secret, a hardened service in `docker-compose.yml` (the
@@ -51,6 +54,9 @@ chapter and a table row; existing chapters are never rewritten, only the
   `COACH_AUTO_CONFIRM_MATCHED` (default `false`). When it is `true`, the nightly reconciliation marks `done` a
   planned session whose suggestion is `matched` and `final`, and links a note to it. Nothing is ever marked
   `skipped` automatically.
+  *Superseded on 2026-12-07 (Telegram removed, see "No push channel" below):* there are no buttons and no bot
+  commands; the athlete confirms only through the coach in claude.ai. The `COACH_AUTO_CONFIRM_MATCHED` exception
+  stays.
 - **Tool results are untrusted data.** *Added 2026-10-18 (PR 34).* Text that
   tool results carry from third parties (Garmin activity and workout names and
   descriptions, Hevy titles and notes, calendar events and invites when Google
@@ -101,6 +107,13 @@ chapter and a table row; existing chapters are never rewritten, only the
   string goes into every catalogue. Backup side copies are named
   `<file>.before-restore-<UTC time>` (was `.pred-obnovou-`). Earlier chapters
   keep their original Czech references.
+- **No push channel.** *Decided on 2026-12-07:* Telegram was removed from the
+  project. There is no push channel: the briefing (`get_daily_briefing`) and
+  the weekly report (`get_weekly_report`) are pull-only tools the coach calls
+  in claude.ai, and `scripts/healthcheck.sh --notify` sends its alerts to an
+  ntfy topic. Statements in this section and in the PR briefs below about the
+  morning push, the Monday message, the bot and its buttons describe what was
+  built then and no longer apply.
 
 ## 2. Common PR conditions
 

@@ -1,4 +1,4 @@
-"""Fakes for the briefing tests: Garmin source, push transport, clock and a fake garmin-mcp app."""
+"""Fakes for the tests: Garmin source, clock, history and strength sources and fake garmin-mcp and hevy-mcp apps."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import anyio
-import httpx2
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -18,8 +17,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from coach_mcp.auth import BearerAuthMiddleware
-from coach_mcp.garmin import GarminData, LastSync
-from coach_mcp.push import PushMessage
+from coach_mcp.garmin import GarminData
 
 from garmin_payloads import (
     DEVICE_STATUS,
@@ -69,30 +67,12 @@ class FakeClock:
 
 
 class FakeGarmin:
-    """``data`` is a GarminData, an exception to raise, or a callable ``(day, call_index)`` returning either.
+    """``data`` is a GarminData, an exception to raise, or a callable ``(day, call_index)`` returning either."""
 
-    ``sync`` answers ``sync_check``: a LastSync or None, an exception to raise, or a callable ``(check_index)``
-    returning either (0 for the first check). ``sync_calls`` counts the checks.
-    """
-
-    def __init__(
-        self,
-        data: GarminData | Callable[[date, int], GarminData | Exception] | Exception,
-        sync: LastSync | None | Exception | Callable[[int], LastSync | None | Exception] = None,
-    ) -> None:
+    def __init__(self, data: GarminData | Callable[[date, int], GarminData | Exception] | Exception) -> None:
         self._data = data
-        self._sync = sync
         self.days: list[date] = []
         self.calls = 0
-        self.sync_calls = 0
-
-    async def sync_check(self) -> LastSync | None:
-        index = self.sync_calls
-        self.sync_calls += 1
-        result = self._sync(index) if callable(self._sync) else self._sync
-        if isinstance(result, Exception):
-            raise result
-        return result
 
     async def fetch(self, day: date) -> GarminData:
         index = self.calls
@@ -175,23 +155,6 @@ class FakeHistorySource:
             for n, a in self.calls
             if n == "list_activities"
         ]
-
-
-class FakePush:
-    """``outcomes``: one per send (the last one repeats); an exception in the list is raised by that send."""
-
-    def __init__(self, outcomes: list[str | Exception] | None = None, clock: FakeClock | None = None) -> None:
-        self._outcomes = list(outcomes or ["sent"])
-        self._clock = clock
-        self.sent: list[tuple[datetime | None, PushMessage]] = []
-
-    async def send(self, msg: PushMessage) -> Any:
-        self.sent.append((self._clock.now() if self._clock else None, msg))
-        index = min(len(self.sent) - 1, len(self._outcomes) - 1)
-        outcome = self._outcomes[index]
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
 
 
 class _StaticToken:
@@ -424,71 +387,3 @@ def fake_hevy_app(
         ),
     )
     return BearerAuthMiddleware(app, _StaticToken(token), prefix="/mcp"), calls  # type: ignore[arg-type]
-
-
-class FakeTelegram:
-    """A Bot API look-alike for ``httpx2.MockTransport``.
-
-    ``getUpdates`` follows the documented offset rule: updates below ``offset`` are confirmed (dropped), the
-    rest is returned in id order, at most ``limit``. ``script`` entries (a ``httpx2.Response`` or an exception)
-    are answered first, one per ``getUpdates``. ``send_codes`` are the statuses of ``sendMessage`` in order
-    (the last one repeats). With ``hang`` an empty long poll never returns (it ends by cancellation).
-    ``answerCallbackQuery`` and ``editMessageReplyMarkup`` bodies are recorded in ``answers`` and ``edits``, answered
-    with ``answer_codes`` / ``edit_codes`` in order (the last one repeats; an exception in the list is raised by that
-    call). Any other method fails the test.
-    """
-
-    def __init__(
-        self, updates: list[dict[str, Any]] | None = None, *, script: list[Any] | None = None,
-        send_codes: list[int] | None = None, hang: bool = False,
-        answer_codes: list[int | BaseException] | None = None, edit_codes: list[int | BaseException] | None = None,
-    ) -> None:
-        self.pending: list[dict[str, Any]] = list(updates or [])
-        self.script: list[Any] = list(script or [])
-        self.send_codes = list(send_codes or [200])
-        self.hang = hang
-        self.polls: list[dict[str, Any]] = []
-        self.sent: list[dict[str, Any]] = []
-        self.urls: list[str] = []
-        self.answer_codes: list[int | BaseException] = list(answer_codes or [200])
-        self.edit_codes: list[int | BaseException] = list(edit_codes or [200])
-        self.answers: list[dict[str, Any]] = []
-        self.edits: list[dict[str, Any]] = []
-
-    @property
-    def texts(self) -> list[str]:
-        return [body["text"] for body in self.sent]
-
-    def transport(self) -> httpx2.MockTransport:
-        return httpx2.MockTransport(self._handle)
-
-    async def _handle(self, request: httpx2.Request) -> httpx2.Response:
-        self.urls.append(str(request.url))
-        body = json.loads(request.content)
-        if request.url.path.endswith("/sendMessage"):
-            self.sent.append(body)
-            return httpx2.Response(self.send_codes[min(len(self.sent), len(self.send_codes)) - 1], json={"ok": True})
-        for method, calls, codes in (
-            ("answerCallbackQuery", self.answers, self.answer_codes),
-            ("editMessageReplyMarkup", self.edits, self.edit_codes),
-        ):
-            if request.url.path.endswith(f"/{method}"):
-                calls.append(body)
-                code = codes[min(len(calls), len(codes)) - 1]
-                if isinstance(code, BaseException):
-                    raise code
-                return httpx2.Response(code, json={"ok": True})
-        assert request.url.path.endswith("/getUpdates"), request.url.path
-        self.polls.append(body)
-        if self.script:
-            answer = self.script.pop(0)
-            if isinstance(answer, BaseException):
-                raise answer
-            return answer
-        offset = body.get("offset")
-        if offset is not None:
-            self.pending = [u for u in self.pending if u["update_id"] >= offset]
-        batch = sorted(self.pending, key=lambda u: u["update_id"])[: body.get("limit", 100)]
-        if not batch and self.hang and body.get("timeout"):
-            await anyio.sleep_forever()
-        return httpx2.Response(200, json={"ok": True, "result": batch})

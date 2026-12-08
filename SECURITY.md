@@ -15,8 +15,7 @@ expect. You should get an answer within a week.
 In scope:
 - `gateway/`: authorization, PKCE, token issue/refresh/revocation, resource binding, the Funnel source-IP
   restriction, login lockout, CSRF, the reverse proxy and audit logging.
-- `coach-mcp/`, `garmin-mcp/`: tool access control (the read-only token), handling of health data in logs, the
-  Telegram integration.
+- `coach-mcp/`, `garmin-mcp/`: tool access control (the read-only token), handling of health data in logs.
 - `docker-compose.yml`, `tailscale/` and `scripts/`: container hardening, secret handling.
 - The coach's model behaviour: prompt injection through tool results (text that third parties write into Garmin,
   Hevy or calendar data) that makes the model act against the owner, within the limits in the README,

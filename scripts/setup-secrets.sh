@@ -7,8 +7,7 @@
 #   scripts/setup-secrets.sh password        change the gateway login password
 #   scripts/setup-secrets.sh totp            enrol a new TOTP authenticator
 #   scripts/setup-secrets.sh backend-tokens  rotate the internal tokens (hevy, garmin, coach, garmin read-only)
-#   scripts/setup-secrets.sh telegram-token  set the Telegram bot token (morning briefing), show the chat id
-#   scripts/setup-secrets.sh telegram-chat-id  show the chat id of your chat with the bot again
+#   scripts/setup-secrets.sh ntfy-token      set the ntfy access token of scripts/healthcheck.sh --notify (optional)
 #   scripts/setup-secrets.sh fix-perms       re-apply ownership/permissions
 #
 # Secrets are typed with hidden input and written directly to files (mode 0640,
@@ -173,88 +172,17 @@ ensure_garmin_readonly_token() {
   return 0
 }
 
-# Empty placeholder so docker compose can mount the secret while the morning briefing is off
-# (coach-mcp sends nothing while COACH_TELEGRAM_CHAT_ID is empty).
-ensure_telegram_token() {
-  local file="$SECRETS_DIR/telegram_bot_token"
-  if [[ ! -e "$file" ]]; then
-    ensure_dir
-    (umask 077 && : > "$file")
-    set_perms "$file"
-    ok "Created: secrets/telegram_bot_token (empty, morning briefing off)"
-  fi
-  return 0
-}
-
-wait_enter() { IFS= read -r _ </dev/tty; }
-
-# Lists the private chats that recently wrote to the bot (getUpdates keeps them for 24 hours).
-show_telegram_chat_ids() {
-  local body code ids
-  body="$(mktemp)"
-  info "Now send the bot any message in Telegram (for example /start), then press Enter here."
-  wait_enter
-  code="$(telegram_api "$1" getUpdates "$body")"
-  ids=""
-  if [[ "$code" == 200 ]]; then
-    ids="$(python3 - "$body" <<'PY' || true
-import json
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as fh:
-        updates = json.load(fh).get("result") or []
-except (OSError, ValueError, AttributeError):
-    updates = []
-seen = {}
-for update in updates if isinstance(updates, list) else []:
-    for key in ("message", "edited_message", "my_chat_member"):
-        chat = (update.get(key) or {}).get("chat") or {} if isinstance(update, dict) else {}
-        if chat.get("type") == "private" and isinstance(chat.get("id"), int):
-            name = str(chat.get("first_name") or "")
-            # Anyone can write to the bot: keep only printable characters (no terminal escapes), at most 40.
-            seen.setdefault(chat["id"], "".join(c for c in name if c.isprintable())[:40])
-for chat_id, name in seen.items():
-    print(f"{chat_id} ({name})" if name else chat_id)
-PY
-)"
-  fi
-  rm -f "$body"
-  if [[ -z "$ids" ]]; then
-    warn "No private chat with the bot found (HTTP $code). Message the bot and run scripts/setup-secrets.sh telegram-chat-id."
-    info "With two-way Telegram on, coach-mcp reads your messages first: docker compose stop coach-mcp, then run this again."
-    info "Afterwards: docker compose start coach-mcp."
-    return 0
-  fi
-  ok "Private chats with the bot (chat id and name):"
-  printf '%s\n' "$ids" | sed 's/^/  /'
-  info "Add the line COACH_TELEGRAM_CHAT_ID= with your chat id to .env and run docker compose up -d coach-mcp."
-}
-
-cmd_telegram_token() {
-  local token code
-  info "Bot token from @BotFather in Telegram (/newbot), shaped like 123456789:AA..."
-  token="$(read_hidden 'Telegram bot token: ')"
-  [[ "$token" =~ $TELEGRAM_TOKEN_RE ]] \
-    || die "This does not look like a Telegram bot token (digits, a colon, characters). Nothing was saved."
-  code="$(telegram_api "$token" getMe /dev/null)"
-  case "$code" in
-    200) ok "Bot token verified." ;;
-    401|404) die "Telegram rejected the token (HTTP $code). Nothing was saved." ;;
-    *) warn "Could not verify the token (HTTP $code); saving it anyway." ;;
-  esac
-  write_secret telegram_bot_token "$token"
-  show_telegram_chat_ids "$token"
-  recreate coach-mcp
-}
-
-cmd_telegram_chat_id() {
+# The access token scripts/healthcheck.sh --notify sends to ntfy (HEALTHCHECK_NTFY_URL in .env). Only a topic
+# that needs authentication has one; no container reads the file, so nothing is recreated.
+cmd_ntfy_token() {
   local token
-  has_secret telegram_bot_token || die "Save the bot token first: scripts/setup-secrets.sh telegram-token"
-  token="$(tr -d '\r\n' < "$SECRETS_DIR/telegram_bot_token")"
-  [[ "$token" =~ $TELEGRAM_TOKEN_RE ]] \
-    || die "The file secrets/telegram_bot_token does not hold a bot token. Run scripts/setup-secrets.sh telegram-token."
-  show_telegram_chat_ids "$token"
+  info "ntfy access token (ntfy web app: Account, Access tokens; or \`ntfy token add\` on your own server)."
+  info "A topic that needs no authentication has no token: delete secrets/ntfy_token instead."
+  token="$(read_hidden 'ntfy access token (tk_...): ')"
+  [[ "$token" =~ $NTFY_TOKEN_RE ]] \
+    || die "This does not look like an access token (letters, digits and ._~+/=- only). Nothing was saved."
+  write_secret ntfy_token "$token"
+  info "It is used by the next run of scripts/healthcheck.sh --notify."
 }
 
 cmd_fix_perms() {
@@ -271,13 +199,12 @@ cmd_all() {
   ensure_dir
   ensure_backend_tokens
   ensure_garmin_readonly_token
-  ensure_telegram_token
   has_secret ts_authkey || cmd_ts_authkey
   has_secret hevy_api_key || cmd_hevy_key
   has_secret gateway_password_hash || cmd_password
   has_secret gateway_totp_secret || cmd_totp
   cmd_fix_perms
-  ok "All secrets are in place. Rotation: scripts/setup-secrets.sh <hevy-key|password|totp|backend-tokens|telegram-token>"
+  ok "All secrets are in place. Rotation: scripts/setup-secrets.sh <hevy-key|password|totp|backend-tokens>"
 }
 
 require_docker
@@ -288,8 +215,7 @@ case "${1:-all}" in
   password) cmd_password ;;
   totp) cmd_totp ;;
   backend-tokens) cmd_backend_tokens ;;
-  telegram-token) cmd_telegram_token ;;
-  telegram-chat-id) cmd_telegram_chat_id ;;
+  ntfy-token) cmd_ntfy_token ;;
   fix-perms) cmd_fix_perms ;;
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  *) sed -n '2,15p' "$0"; exit 2 ;;
 esac

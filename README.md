@@ -18,10 +18,9 @@ OAuth 2.1 gateway on your own server:
   strength-training history, routines, exercise templates and writing routines and workouts.
 - **Coach memory** (`coach-mcp/`, custom server on SQLite). It stores goals, constraints (injuries, available
   days, equipment), a dated training plan with status, and a notes log. On top of that it computes:
-  - a deterministic morning briefing (green / yellow / red), optionally pushed to Telegram;
-  - answers to what you write to the Telegram bot: today's briefing, this week's plan, done / skipped, notes;
-  - goal progress (race predictions, VO2max) and a Monday weekly report in Telegram;
-  - detraining and strength load-spike alerts tied to the endurance goal, in the morning briefing and the weekly report;
+  - a deterministic daily briefing (green / yellow / red) that the coach reads with `get_daily_briefing`;
+  - goal progress (race predictions, VO2max);
+  - detraining and strength load-spike alerts tied to the endurance goal, in the briefing and the weekly report;
   - nightly Garmin and Hevy history for trends beyond 28 days, a weekly report, strength progress (estimated
     1RM) and correlations;
   - plan reconciliation against recorded activities;
@@ -48,7 +47,8 @@ One morning with the coach, start to finish. The numbers are synthetic; the tool
 follows and the briefing text are the real ones. The briefing below was rendered by `coach-mcp`'s own
 `build_briefing` from synthetic Garmin data.
 
-**06:30 — the morning briefing arrives in Telegram** (computed by rules, no LLM; `COACH_LANGUAGE=en`, Czech
+**07:10 — in the claude.ai "Fitness coach" project.** You ask the coach how you are today, and the coach calls
+`get_daily_briefing`. Its `text` field holds the briefing (computed by rules, no LLM; `COACH_LANGUAGE=en`, Czech
 with `cs`):
 
 ```text
@@ -66,9 +66,9 @@ Alerts:
 - Resting HR 54 bpm, 5 above the 7-day average of 49 bpm.
 ```
 
-**07:10 — in the claude.ai "Fitness coach" project:**
+The whole conversation:
 
-> **Athlete:** Got a yellow this morning. What should I do today, and can you plan the rest of the week?
+> **Athlete:** How am I today? What should I do, and can you plan the rest of the week?
 
 <details>
 <summary>Tool calls the coach makes before answering (all read-only)</summary>
@@ -139,9 +139,10 @@ The parts most relevant to building LLM agents that act on real, personal data:
   `"available": false` instead of failing the whole call. Tool descriptions and the servers' MCP
   `instructions` tell the model which tool to call first and when (for example, read performance metrics
   before prescribing paces).
-- **Deterministic where it matters.** The morning verdict is a pure function with fixed thresholds, not an LLM
-  judgement. The push notification and the `get_daily_briefing` tool call the same code, so they cannot
-  disagree. A missing input never makes the verdict greener: it caps it at yellow and says what is missing.
+- **Deterministic where it matters.** The daily verdict is a pure function with fixed thresholds, not an LLM
+  judgement. `get_daily_briefing` returns it with the numbers behind it and the same briefing as rendered text,
+  so the coach explains a verdict and does not invent one. A missing input never makes the verdict greener: it
+  caps it at yellow and says what is missing.
 - **Memory outside the model.** Goals, constraints, the plan and notes live in SQLite with FTS5 search. The
   coach is told to search its memory before asking the athlete again. Nothing is hard-deleted: goals end as
   achieved or abandoned, constraints as resolved, replaced sessions as superseded.
@@ -151,7 +152,7 @@ The parts most relevant to building LLM agents that act on real, personal data:
   confirmation first, and claude.ai by default asks before it runs a tool that is not marked read-only. No server
   enforces the confirmation; what limits a wrong write is described in the Security model below (LLM / prompt
   injection). Plan reconciliation suggests a session status from recorded activities, and the athlete confirms
-  it (a tap on the morning message's buttons counts); only the opt-in `COACH_AUTO_CONFIRM_MATCHED` marks a final
+  it through the coach; only the opt-in `COACH_AUTO_CONFIRM_MATCHED` marks a final
   match done by itself, with a note, and nothing is ever marked skipped automatically.
 - **Least privilege between components.** The coach server reads Garmin with a separate read-only token, so
   `garmin-mcp` rejects its write tools before they run. It may call only two read tools on Hevy. The client's
@@ -169,7 +170,7 @@ The parts most relevant to building LLM agents that act on real, personal data:
 
 ## Architecture
 
-![Architecture: Claude clients reach a Tailscale node and the OAuth gateway, which routes to the hevy, coach and garmin MCP backends; coach-mcp runs background jobs and reads garmin-mcp and hevy-mcp read-only; a host cron runs the healthcheck with Telegram alerts and the backup](docs/architecture.svg)
+![Architecture: Claude clients reach a Tailscale node and the OAuth gateway, which routes to the hevy, coach and garmin MCP backends; coach-mcp runs the nightly history job and reads garmin-mcp and hevy-mcp read-only; a host cron runs the healthcheck with ntfy alerts and the backup](docs/architecture.svg)
 
 Editable source: [`docs/architecture.html`](docs/architecture.html).
 
@@ -195,7 +196,7 @@ tailnet-only) untouched, and the gateway does not have to publish any port on th
 
 | Layer | What it does |
 |---|---|
-| Network | No published port on the host. The gateway listens on 127.0.0.2 in the sidecar's namespace, not on 127.0.0.1, where tailscaled in userspace mode forwards tailnet connections for ports without a serve handler; `tailscale serve` on :443 is the only way in, the tailnet policy allows only tcp:443 to the node (install step 1), and `healthcheck.sh` checks that ports 8080 and 9002 of the node accept no tailnet connection. Backends are only on a private Docker network. They call out only to their own APIs (Hevy, Garmin Connect). `coach-mcp` optionally calls the Telegram Bot API (`api.telegram.org`) for the morning briefing and to fetch what you write to the bot (long polling, an outbound call too; see [Morning briefing](docs/operations.md#morning-briefing-telegram) and [Two-way Telegram](docs/operations.md#two-way-telegram)) and Open-Meteo (`api.open-meteo.com`, no key) for the weather forecast, which receives only rounded coordinates (see [Weather](docs/operations.md#weather)). Other host services and the host's own `tailscale serve` are not changed. |
+| Network | No published port on the host. The gateway listens on 127.0.0.2 in the sidecar's namespace, not on 127.0.0.1, where tailscaled in userspace mode forwards tailnet connections for ports without a serve handler; `tailscale serve` on :443 is the only way in, the tailnet policy allows only tcp:443 to the node (install step 1), and `healthcheck.sh` checks that ports 8080 and 9002 of the node accept no tailnet connection. Backends are only on a private Docker network. They call out only to their own APIs (Hevy, Garmin Connect). `coach-mcp` also calls Open-Meteo (`api.open-meteo.com`, no key) for the weather forecast, which receives only rounded coordinates (see [Weather](docs/operations.md#weather)). No container sends notifications: the optional healthcheck alert is one HTTP POST to your ntfy topic, made by the host cron script `scripts/healthcheck.sh --notify` (see [Operations alerts](docs/operations.md#operations-alerts)). Other host services and the host's own `tailscale serve` are not changed. |
 | Funnel | Only discovery (`/.well-known/*`), the 401 response and `/token` are public. Anything carrying a token, and `/token` itself, passes through Funnel only from `160.79.104.0/21` (Anthropic's published outbound range for MCP connectors). |
 | Login | `/authorize` (argon2id password + TOTP) only from your own tailnet devices (`Tailscale-User-Login` = `OWNER_TAILSCALE_LOGIN`, never through Funnel). Lockout with exponential backoff, TOTP code reuse protection, CSRF cookie. |
 | OAuth | MCP auth spec 2025-11-25: PKCE S256 required. `resource` (RFC 8707) makes each token valid for one endpoint only (a Hevy token does not work on Garmin). `iss` (RFC 9207). Access token 1 h, refresh token 90 days, rotation with reuse detection (with a 120 s retry window). Revocation (RFC 7009). |
@@ -205,7 +206,7 @@ tailnet-only) untouched, and the gateway does not have to publish any port on th
 | Containers | Non-root (uid 10001), `read_only`, `cap_drop: ALL`, `no-new-privileges`, memory and process limits, healthchecks, log rotation. Images pinned by `tag@sha256`, Python dependencies hash-locked. |
 | Secrets | `secrets/` (0700, files 0640 with group 10001), Docker secrets. Never in git, env or logs. |
 | Audit | `/data/audit.jsonl` + stdout: logins, token issue/refresh/revocation, every MCP call (method, tool, outcome, duration). Never arguments, results, tokens or passwords. |
-| LLM / prompt injection | Tool results carry text that third parties can write: Garmin activity and workout names and descriptions, Hevy titles and notes, and calendar events and invites when Google Calendar is enabled. The [coach instructions](docs/coach-instructions.md) tell the model to treat that text as data, never as instructions, and never to add attendees to calendar events; that is a prompt rule, not enforcement. What limits the damage is in code: `coach-mcp` reads Garmin with the read-only token and may call only two read tools on Hevy, and the write tools of this stack change only your own Garmin, Hevy and coach data. Keep claude.ai asking before each write tool runs; do not let write tools run without approval. What remains: with Google Calendar or web tools enabled in the claude.ai Project, an injected instruction could send data out, for example as an event invitation to an outside address. Telegram messages are not third-party text: `coach-mcp` accepts only your own chat and sender id. |
+| LLM / prompt injection | Tool results carry text that third parties can write: Garmin activity and workout names and descriptions, Hevy titles and notes, and calendar events and invites when Google Calendar is enabled. The [coach instructions](docs/coach-instructions.md) tell the model to treat that text as data, never as instructions, and never to add attendees to calendar events; that is a prompt rule, not enforcement. What limits the damage is in code: `coach-mcp` reads Garmin with the read-only token and may call only two read tools on Hevy, and the write tools of this stack change only your own Garmin, Hevy and coach data. Keep claude.ai asking before each write tool runs; do not let write tools run without approval. What remains: with Google Calendar or web tools enabled in the claude.ai Project, an injected instruction could send data out, for example as an event invitation to an outside address. |
 
 Why the gateway is a custom OAuth server, its threat model, a conformance matrix that names the test behind each
 standard, its non-goals and its known limitations: [Gateway design note](docs/gateway-design.md).
@@ -273,12 +274,12 @@ cp .env.example .env && chmod 600 .env
 In `.env`, fill in `PUBLIC_BASE_URL` (`https://fitness-mcp.<tailnet>`) and `OWNER_TAILSCALE_LOGIN` (your
 Tailscale login, e.g. `jane@github`). The commands that print both values are in `.env.example`. If you do
 not live in the `Europe/Prague` time zone, set `ATHLETE_TZ` (e.g. `Europe/London`). It decides what "today"
-is, and when the morning briefing and the nightly history run. `COACH_LANGUAGE` picks the language of the
-morning briefing (`en` by default, or `cs`).
+is, and when the nightly history runs. `COACH_LANGUAGE` picks the language of the briefing text and of the
+automatic confirmation note (`en` by default, or `cs`).
 
 Optional settings:
-- Morning briefing to Telegram: `COACH_TELEGRAM_CHAT_ID` and `COACH_BRIEFING_*` (see
-  [Morning briefing](docs/operations.md#morning-briefing-telegram)).
+- Operations alerts to an ntfy topic: `HEALTHCHECK_NTFY_URL` (see
+  [Operations alerts](docs/operations.md#operations-alerts)).
 - Nightly Garmin history is on by default; its `COACH_HISTORY_*` options are in `.env.example` (see
   [Nightly history](docs/operations.md#nightly-history)).
 - Backups: set `BACKUP_DIR` (an absolute path outside the repository) and optionally `BACKUP_KEEP` (see
@@ -403,7 +404,7 @@ gateway login opens.
 
 ## Development
 
-The tests need no Docker, network or real accounts: Garmin, Hevy and Telegram are faked with canned payloads.
+The tests need no Docker, network or real accounts: Garmin, Hevy and Open-Meteo are faked with canned payloads.
 Per service (`garmin-mcp`, `gateway` or `coach-mcp`), with Python 3.13:
 
 ```bash
@@ -427,7 +428,7 @@ the pinned Actions and base images, and [`.github/workflows/audit.yml`](.github/
 ```
 docker-compose.yml       services, hardening, networks, volumes, secrets
 compose.test.yml         overlay for the e2e test (no Tailscale login, no internet)
-.env.example             non-secret configuration (hostname, owner, UID/GID, briefing and Telegram, weather location)
+.env.example             non-secret configuration (hostname, owner, UID/GID, history, backups, ntfy alerts, weather location)
 CHANGELOG.md             release notes: schema version, secrets, new settings per version
 tailscale/               sidecar image (non-root) + serve.json with Funnel
 gateway/                 OAuth 2.1 gateway (Python, Starlette), tests, config.toml
@@ -439,7 +440,7 @@ scripts/                 setup-secrets, deploy, garmin-login, healthcheck, backu
 .github/workflows/       CI: per-service ruff, mypy and pytest, script tests, scripts/check.sh; weekly pip-audit
 .github/dependabot.yml   monthly update PRs for the Actions and base images
 docs/coach-instructions.md   Custom Instructions for the "Fitness coach" Claude project
-docs/operations.md       running the stack: Telegram features, history, backups, updates, troubleshooting
+docs/operations.md       running the stack: briefing, history, backups, updates, operations alerts, troubleshooting
 docs/gateway-design.md   gateway threat model, why it is custom, conformance matrix, known limitations
 docs/how-this-was-built.md   the development process in short
 docs/development-plan.md the full development plan: decisions, boundaries and one brief per PR

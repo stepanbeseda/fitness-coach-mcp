@@ -18,7 +18,7 @@ import pytest
 from fakes import fake_garmin_app, fake_garmin_running
 from mcp.types import CallToolResult, TextContent
 
-from coach_mcp import briefing, history, scheduler
+from coach_mcp import briefing, history
 from coach_mcp.config import Settings
 from coach_mcp.garmin import ALLOWED_TOOLS, BRIEFING_TOOLS, ERROR_KIND_KEY, HISTORY_TOOLS, GarminReader
 
@@ -70,7 +70,7 @@ async def test_the_briefing_reads_every_metric_with_the_coachs_arguments(tmp_pat
         data = await reader(app, tmp_path).fetch(DAY)
     assert calls == [(t, RECORDS[f"{t} ok"]["arguments"]) for t in BRIEFING_TOOLS]  # the arguments match
     assert data.calls == dict.fromkeys(BRIEFING_TOOLS, "ok")
-    assert data.last_sync is not None and scheduler.reusable(data)
+    assert data.last_sync is not None
     made = briefing.build_briefing(DAY, data, [], {})
     assert made.payload["missing"] == []
     holds = {a["key"]: a["holds"] for a in made.payload["alerts"]}

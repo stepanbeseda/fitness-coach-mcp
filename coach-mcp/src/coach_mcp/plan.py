@@ -1,18 +1,17 @@
 """The rules for changing the training plan: marking a planned session and adding a note.
 
-Both ways in call this module and keep no rule of their own: the MCP tools (``tools.update_session`` and
-``tools.add_note``) and the athlete's Telegram messages (``inbound.py``: ``/done``, ``/skip`` and free text). Each
-call checks and writes in one SQLite write transaction (``Store.transaction``, ``BEGIN IMMEDIATE``), so no other
+The MCP tools (``tools.update_session`` and ``tools.add_note``) and the nightly automatic confirmation
+(``history.py``) call this module and keep no rule of their own. Each call checks and writes in one SQLite write transaction (``Store.transaction``, ``BEGIN IMMEDIATE``), so no other
 writer can change the session between the check and the write. A call returns what it wrote, or a ``Refusal``
 whose ``Reason`` comes from a closed set; the caller puts the reason into its own words (the English ``ToolError``
-texts in ``tools.py``, the ``ReplyTexts`` catalogue in ``inbound.py``). The clock is the caller's: ``today`` and
+texts in ``tools.py``). The clock is the caller's: ``today`` and
 the note's day are passed in, never read here.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from enum import StrEnum
 from typing import Any
 
@@ -149,11 +148,8 @@ def add_note(
     text: str,
     *,
     session_id: int | None = None,
-    inbound: tuple[str, int, datetime] | None = None,
 ) -> Noted | Refusal:
-    """Store a note for ``day``, optionally linked to a session. ``inbound``: (bot id, next update id, now) of the
-    Telegram update the note came from, stored in the same transaction, so a restart can neither lose the note nor
-    store it twice."""
+    """Store a note for ``day``, optionally linked to a session."""
     checked = note_text(text)
     if isinstance(checked, Refusal):
         return checked
@@ -161,8 +157,6 @@ def add_note(
         if session_id is not None and tx.get_session(session_id) is None:
             return Refusal(Reason.NOT_FOUND, session_id)
         note_id = tx.insert_note(day, checked, session_id)
-        if inbound is not None:
-            tx.set_inbound(*inbound)
         return Noted(_must(tx.get_note(note_id)))
 
 

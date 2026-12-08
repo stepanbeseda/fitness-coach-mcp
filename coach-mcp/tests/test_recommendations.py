@@ -1,4 +1,4 @@
-"""The recommendation rules of the Monday report (PR 39): ``recommend`` over hand-built ``get_weekly_report`` results.
+"""The recommendation rules of the weekly report (PR 39): ``recommend`` over hand-built ``get_weekly_report`` results.
 
 Every expected value is a literal (the items of the rule table, the numbers behind them, the order and the hiding),
 not computed from the code under test.

@@ -2,7 +2,7 @@
 
 ``get_goal_progress`` reads only what the nightly history stored (race predictions, running VO2max) and
 computes the current value, the values 4 and 12 weeks ago, a least-squares trend and the value at the target
-date at that trend. Reasons are codes, not prose, so the Monday message can translate them.
+date at that trend. Reasons are codes, not prose.
 """
 
 from __future__ import annotations

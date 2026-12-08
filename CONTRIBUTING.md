@@ -6,7 +6,7 @@ for anything larger, please open an issue first so we can agree on the approach.
 ## Ground rules
 
 - **One change per PR**, with its documentation and tests in the same PR.
-- **Tests are offline.** Garmin, Hevy, Telegram and Open-Meteo are faked with canned payloads; no test touches the
+- **Tests are offline.** Garmin, Hevy and Open-Meteo are faked with canned payloads; no test touches the
   network or a real account.
 - **Green check.** `ruff check src tests`, `mypy` and `pytest` pass for every service you touch, and
   `scripts/check.sh` (Docker test stages + end-to-end flow) ends with `CHECK OK`. CI runs the same.

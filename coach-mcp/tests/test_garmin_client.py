@@ -16,7 +16,6 @@ from coach_mcp.garmin import (
     ALLOWED_TOOLS,
     BRIEFING_TOOLS,
     HISTORY_TOOLS,
-    SYNC_TOOL,
     GarminReader,
     LastSync,
     parse_last_sync,
@@ -170,7 +169,6 @@ async def test_only_allowlisted_tools_can_be_called():
     with pytest.raises(ValueError):
         await garmin_module._call(Boom(), "create_workout", {})  # type: ignore[arg-type]
     assert BRIEFING_TOOLS == ("get_device_status", "get_recovery_snapshot", "get_hrv_trend", "list_scheduled_workouts")
-    assert SYNC_TOOL == "get_device_status" and SYNC_TOOL in ALLOWED_TOOLS
     assert ALLOWED_TOOLS == (*BRIEFING_TOOLS, "list_activities", "get_race_predictions")
     assert set(HISTORY_TOOLS) <= set(ALLOWED_TOOLS)
     assert HISTORY_TOOLS == ("get_recovery_snapshot", "list_activities", "get_race_predictions")
@@ -444,74 +442,6 @@ class RecordingTransport(httpx2.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         self.paths.append(request.url.path)
         return await self.inner.handle_async_request(request)
-
-
-@pytest.mark.anyio
-async def test_sync_check_calls_only_the_device_status_tool(tmp_path, caplog):
-    app, calls = fake_garmin_app(TOKEN)
-    transport = RecordingTransport(httpx2.ASGITransport(app=app))
-    reader = GarminReader(reader_settings(tmp_path), transport=transport)
-    caplog.set_level(logging.DEBUG)
-    async with fake_garmin_running(app):
-        last = await reader.sync_check()
-    assert last == SYNC_0507
-    assert calls == [("get_device_status", {})]
-    assert transport.paths and not any(path.endswith("/healthz") for path in transport.paths)
-    assert "garmin sync_check status=ok" in caplog.text
-    for private in ("05:07", "5:07", "03:07", "Example Watch"):  # R6: the log carries outcome words only
-        assert private not in caplog.text
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("kwargs", "status"),
-    [
-        ({"errors": {"get_device_status": "SECRET-ERROR-TEXT"}}, "error"),
-        ({"device": {"last_upload": {"available": False}}}, "unknown"),
-        (
-            {"device": {"last_upload": {"time_utc": "9999-12-31T23:59:59Z", "time_local": "9999-12-31T23:59"}}},
-            "unknown",
-        ),
-        ({"errors": {"get_device_status": "Garmin is not logged in. Run scripts/garmin-login.sh"}}, "auth_error"),
-    ],
-    ids=["tool-error", "unavailable", "year-9999", "login-error"],
-)
-async def test_sync_check_is_none_when_the_tool_gives_no_time(tmp_path, caplog, kwargs, status):
-    app, calls = fake_garmin_app(TOKEN, **kwargs)
-    caplog.set_level(logging.DEBUG)
-    async with fake_garmin_running(app):
-        assert await reader_for(app, tmp_path).sync_check() is None
-    assert [name for name, _ in calls] == ["get_device_status"]
-    assert f"garmin sync_check status={status}" in caplog.text
-    ours = "\n".join(r.getMessage() for r in caplog.records if r.name == "coach_mcp.garmin")
-    assert "SECRET-ERROR-TEXT" not in ours
-
-
-@pytest.mark.anyio
-async def test_sync_check_unreachable_backend(tmp_path, caplog):
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        raise httpx2.ConnectError("down")
-
-    caplog.set_level(logging.DEBUG)
-    reader = GarminReader(reader_settings(tmp_path), transport=httpx2.MockTransport(handler))
-    assert await reader.sync_check() is None
-    assert "garmin sync_check status=unreachable" in caplog.text
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("token", [None, "short"])
-async def test_sync_check_without_a_token_makes_no_request(tmp_path, token, caplog):
-    requests: list[httpx2.Request] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(200, json={})
-
-    caplog.set_level(logging.DEBUG)
-    reader = GarminReader(reader_settings(tmp_path, token), transport=httpx2.MockTransport(handler))
-    assert await reader.sync_check() is None
-    assert requests == []
-    assert "garmin sync_check status=no_credentials" in caplog.text
 
 
 def _status(utc: object = "2026-10-07T03:12:00Z", local: object = "2026-10-07T05:12") -> dict:

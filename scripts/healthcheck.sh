@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Health of the whole stack. Exit code 0 = healthy, 1 = something needs attention (a problem, or with
-# --notify a Telegram alert that could not be sent), 2 = bad arguments.
+# --notify an ntfy alert that could not be sent), 2 = bad arguments.
 #
 #   scripts/healthcheck.sh                     full report
 #   scripts/healthcheck.sh --quiet             print only problems (for cron)
-#   scripts/healthcheck.sh --quiet --notify    also send changes of the problem set to Telegram (for cron)
+#   scripts/healthcheck.sh --quiet --notify    also send changes of the problem set to ntfy (for cron)
 #
 # Checks: container health, Tailscale node + Funnel, ports 8080 and 9002 of the node closed to the tailnet,
 # OAuth discovery over the tailnet and through the public Funnel path, the login page not being public, Garmin
-# tokens, the coach memory database, the coach scheduler and history, the Hevy API key, drift of the pinned Claude
+# tokens, the coach memory database, the coach nightly history, the Hevy API key, drift of the pinned Claude
 # client metadata and the age of the newest backup.
 #
-# --notify posts to the chat of COACH_TELEGRAM_CHAT_ID with secrets/telegram_bot_token (the morning briefing
-# bot) when the set of failing checks changes, and once when all pass again. Every problem has a key (the
-# failing check); a changed line under the same key is no change. The last accepted set is kept in
-# ${XDG_STATE_HOME:-~/.local/state}/fitness-coach-mcp/healthcheck-notify.state. The token goes to curl on
-# stdin, the chat id and the text in a temporary file: neither is ever on a command line or in the output.
+# --notify publishes to the ntfy topic of HEALTHCHECK_NTFY_URL in .env (the full topic URL, for example
+# https://ntfy.sh/<topic> or a topic of a self-hosted ntfy server) when the set of failing checks changes, and
+# once when all pass again. Every problem has a key (the failing check); a changed line under the same key is
+# no change. The last accepted set is kept in
+# ${XDG_STATE_HOME:-~/.local/state}/fitness-coach-mcp/healthcheck-notify.state. The message is plain text with
+# the title "fitness-coach-mcp healthcheck" and holds only the lines of the failing checks. An access token in
+# secrets/ntfy_token (scripts/setup-secrets.sh ntfy-token) is sent as "Authorization: Bearer"; without that
+# file the message goes out without authentication (a public topic). The topic URL is a secret like the token
+# (whoever knows the topic can read it): both go to curl on stdin and the text in a temporary file, so none of
+# them is ever on a command line or in the output.
 source "$(dirname "$0")/lib.sh"
 
 usage() {
@@ -155,31 +160,13 @@ else
   report_fail coach-db "coach: database unavailable → docker compose logs coach-mcp"
 fi
 
-# 5c. morning briefing scheduler (informational)
-sched="$(dc exec -T coach-mcp python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)).get('scheduler', '?'))" 2>/dev/null || echo '?')"
-case "$sched" in
-  on) report_ok "coach: morning briefing on" ;;
-  off) report_ok "coach: morning briefing off (COACH_TELEGRAM_CHAT_ID in .env)" ;;
-  stopped) report_fail coach-briefing "coach: morning briefing scheduler stopped → docker compose logs coach-mcp and docker compose restart coach-mcp" ;;
-  *) report_warn "coach: morning briefing state unknown" ;;
-esac
-
-# 5d. nightly history (informational)
+# 5c. nightly history (informational)
 hist="$(dc exec -T coach-mcp python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)).get('history', '?'))" 2>/dev/null || echo '?')"
 case "$hist" in
   on) report_ok "coach: nightly history on" ;;
   off) report_ok "coach: nightly history off (COACH_HISTORY_ENABLED in .env)" ;;
   stopped) report_fail coach-history "coach: nightly history stopped → docker compose logs coach-mcp and docker compose restart coach-mcp" ;;
   *) report_warn "coach: nightly history state unknown" ;;
-esac
-
-# 5e. two-way Telegram (informational)
-inb="$(dc exec -T coach-mcp python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)).get('inbound', '?'))" 2>/dev/null || echo '?')"
-case "$inb" in
-  on) report_ok "coach: two-way Telegram on" ;;
-  off) report_ok "coach: two-way Telegram off (COACH_TELEGRAM_INBOUND, or no private chat id in .env)" ;;
-  stopped) report_fail coach-inbound "coach: two-way Telegram stopped → docker compose logs coach-mcp and docker compose restart coach-mcp" ;;
-  *) report_warn "coach: two-way Telegram state unknown" ;;
 esac
 
 # 6. Hevy API key
@@ -282,25 +269,32 @@ notify_fail() {
   fi
 }
 
-# Sends the change of the problem set to Telegram (see the header). Every failure calls notify_fail and returns.
+# Sends the change of the problem set to ntfy (see the header). Every failure calls notify_fail and returns.
+# No failure line ever holds the topic URL or the token.
 notify_step() {
-  local chat="${COACH_TELEGRAM_CHAT_ID:-}" token_file="$SECRETS_DIR/telegram_bot_token" token
-  if [[ -z "$chat" ]]; then
-    notify_fail "COACH_TELEGRAM_CHAT_ID is not set in .env (scripts/setup-secrets.sh telegram-chat-id shows it)"
+  local url="${HEALTHCHECK_NTFY_URL:-}" token_file="$SECRETS_DIR/ntfy_token" token=""
+  if [[ -z "$url" ]]; then
+    notify_fail "HEALTHCHECK_NTFY_URL is not set in .env (the ntfy topic URL, for example https://ntfy.sh/<topic>)"
     return 0
   fi
-  if [[ ! "$chat" =~ ^-?[1-9][0-9]{0,19}$ ]]; then
-    notify_fail "COACH_TELEGRAM_CHAT_ID in .env is not a numeric Telegram chat id"
+  if [[ ! "$url" =~ $NTFY_URL_RE ]]; then
+    notify_fail "HEALTHCHECK_NTFY_URL in .env is not an ntfy topic URL (http(s)://host/topic, no query, no spaces)"
     return 0
   fi
-  if [[ ! -f "$token_file" || ! -r "$token_file" ]]; then
-    notify_fail "secrets/telegram_bot_token is missing or not readable for $(id -un)"
-    return 0
-  fi
-  token="$(tr -d '\r\n' < "$token_file")"
-  if [[ ! "$token" =~ $TELEGRAM_TOKEN_RE ]]; then
-    notify_fail "secrets/telegram_bot_token does not hold a bot token (scripts/setup-secrets.sh telegram-token)"
-    return 0
+  # The token is optional: no file means a topic without authentication.
+  if [[ -e "$token_file" || -L "$token_file" ]]; then
+    if [[ ! -f "$token_file" || ! -r "$token_file" ]]; then
+      notify_fail "secrets/ntfy_token is not readable for $(id -un)"
+      return 0
+    fi
+    # One line, with or without a line end (LF or CRLF). A NUL byte becomes a space, and so a refused token:
+    # bash would drop it from the substitution.
+    token="$(tr '\000' ' ' < "$token_file")"
+    token="${token%$'\r'}"
+    if [[ ! "$token" =~ $NTFY_TOKEN_RE ]]; then
+      notify_fail "secrets/ntfy_token does not hold an access token (scripts/setup-secrets.sh ntfy-token, or delete the file for a topic without a token)"
+      return 0
+    fi
   fi
 
   local dir="${XDG_STATE_HOME:-${HOME:-}/.local/state}/fitness-coach-mcp"
@@ -331,11 +325,10 @@ notify_step() {
   done
 
   local verdict
-  verdict="$(NOTIFY_CHAT_ID="$chat" python3 - "$state" "$NOTIFY_TMP/current" "$NOTIFY_TMP/body.json" "$state.new" 2>/dev/null <<'PY'
-import json
-import os
+  verdict="$(python3 - "$state" "$NOTIFY_TMP/current" "$NOTIFY_TMP/body.txt" "$state.new" 2>/dev/null <<'PY'
 import sys
 
+# ntfy keeps a message of up to 4096 bytes as text; a longer one would arrive as an attachment.
 LIMIT = 4000
 
 
@@ -381,7 +374,7 @@ while True:
     lines.pop()
     cut += 1
 with open(body, "w", encoding="utf-8") as fh:
-    json.dump({"chat_id": int(os.environ["NOTIFY_CHAT_ID"]), "text": text}, fh)
+    fh.write(text)
 print("send")
 PY
 )" || verdict=""
@@ -393,12 +386,10 @@ PY
 
   if [[ "$verdict" == "send" ]]; then
     local code
-    code="$(telegram_api "$token" sendMessage "$NOTIFY_TMP/reply" "$NOTIFY_TMP/body.json")"
-    if [[ "$code" != 200 ]] \
-      || ! python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("ok") is True else 1)' \
-        "$NOTIFY_TMP/reply" 2>/dev/null; then
+    code="$(ntfy_post "$url" "$token" "fitness-coach-mcp healthcheck" "$NOTIFY_TMP/body.txt")"
+    if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
       rm -f "$state.new"
-      notify_fail "Telegram did not accept the message (HTTP $code)"
+      notify_fail "ntfy did not accept the message (HTTP $code)"
       return 0
     fi
   fi
@@ -407,7 +398,7 @@ PY
     return 0
   fi
   if [[ "$verdict" == "send" ]]; then
-    report_ok "notify: Telegram message sent"
+    report_ok "notify: ntfy message sent"
   else
     report_ok "notify: no change since the last run, nothing sent"
   fi
