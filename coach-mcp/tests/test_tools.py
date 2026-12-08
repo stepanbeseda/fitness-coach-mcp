@@ -63,6 +63,44 @@ def test_context_has_four_sections_on_empty_store(store):
     assert ctx["today"] == "2026-10-07"
     assert ctx["week"] == {"start": "2026-10-05", "end": "2026-10-11", "iso_week": "2026-W41"}
     assert ctx["to_confirm"] == []
+    assert ctx["equipment"] is None
+
+
+# ---------------------------------------------------------------- equipment
+
+
+def test_set_equipment_replaces_the_profile_and_the_context_shows_it(store):
+    out = tools.set_equipment(store, available=["machine", "barbell", "machine"], details="  Leg press, dumbbells to 40 kg ")
+    saved = out["equipment"]
+    assert saved["available"] == ["barbell", "machine"]  # catalogue order, once each
+    assert saved["details"] == "Leg press, dumbbells to 40 kg" and saved["updated_at"]
+    assert tools.get_coach_context(store, TODAY)["equipment"] == saved
+    again = tools.set_equipment(store, available=[], details="")["equipment"]
+    assert again["available"] == [] and "details" not in again
+    assert tools.get_coach_context(store, TODAY)["equipment"]["available"] == []  # an empty profile is still a profile
+
+
+def test_set_equipment_rejects_an_unknown_key_and_keeps_the_profile(store):
+    tools.set_equipment(store, available=["barbell"], details=None)
+    assert err(tools.set_equipment, store, available=["barbell", "rings"], details=None) == "unknown equipment: rings"
+    assert err(tools.set_equipment, store, available=["barbell"], details="a\x00b")
+    assert store.gym_equipment()["available"] == ["barbell"]
+
+
+def test_check_equipment_sorts_titles_by_what_the_profile_allows(store):
+    titles = ["Bench Press (Barbell)", "Leg Press (Machine)", "Pull Up", "Push Up (Bodyweight)"]
+    before = tools.check_equipment(store, exercises=titles)
+    assert before["equipment"] is None
+    assert before["not_available"] == [] and before["to_judge"] == titles[:3]
+    assert {e.get("reason") for e in before["exercises"]} == {"equipment_not_set", None}
+    tools.set_equipment(store, available=["barbell", "dumbbell"], details="Pull-up bar")
+    out = tools.check_equipment(store, exercises=titles)
+    assert out["equipment"]["details"] == "Pull-up bar"
+    assert [(e["equipment"], e["allowed"]) for e in out["exercises"]] == [
+        ("barbell", True), ("machine", False), (None, None), ("bodyweight", True)
+    ]
+    assert out["not_available"] == ["Leg Press (Machine)"] and out["to_judge"] == ["Pull Up"]
+    assert err(tools.check_equipment, store, exercises=["Squat (Barbell)", "   "])
 
 
 def test_context_lists_active_goals_with_days_remaining(store):

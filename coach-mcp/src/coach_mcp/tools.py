@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal, assert_never
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import plan
+from . import equipment, plan
 from .goals import parse_target_value, target_value_out
 from .history_view import plan_range
 from .reconcile import RECONCILE_DAYS
@@ -144,6 +144,13 @@ def constraint_out(row: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def equipment_out(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The gym equipment profile; None while the athlete has not given one."""
+    if row is None:
+        return None
+    return _compact({"available": row["available"], "details": row["details"], "updated_at": row["updated_at"]})
+
+
 def note_out(row: dict[str, Any]) -> dict[str, Any]:
     return _compact({"id": row["id"], "date": row["date"], "text": row["text"], "session_id": row["session_id"]})
 
@@ -219,6 +226,7 @@ def get_coach_context(store: Store, today: dt.date) -> dict[str, Any]:
         "week": _week_out(today),
         "goals": [goal_out(g, today) for g in store.list_goals("active")],
         "constraints": [constraint_out(c) for c in store.list_constraints("active")],
+        "equipment": equipment_out(store.gym_equipment()),
         "sessions": sessions_out(store, store.sessions_between(start, end)),
         "to_confirm": [
             s
@@ -373,6 +381,29 @@ def set_constraint(
         raise ToolError(f"constraint {constraint_id} not found")
     row = _must_get(store.get_constraint(constraint_id), "constraint", constraint_id)
     return {"constraint": constraint_out(row), "created": False}
+
+
+def set_equipment(store: Store, *, available: list[str], details: str | None) -> dict[str, Any]:
+    """Replace the whole profile: the catalogue keys the gym has and the free-text details."""
+    try:
+        keys = equipment.normalize(available)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
+    store.set_gym_equipment(keys, _optional_text(details, "details"))
+    return {"equipment": equipment_out(store.gym_equipment())}
+
+
+def check_equipment(store: Store, *, exercises: list[str]) -> dict[str, Any]:
+    """Each exercise title against the stored profile (equipment.check)."""
+    titles = [_required_text(title, "exercise") for title in exercises]
+    profile = store.gym_equipment()
+    checked = equipment.check(titles, None if profile is None else profile["available"])
+    return {
+        "equipment": equipment_out(profile),
+        "exercises": checked,
+        "not_available": [e["title"] for e in checked if e["allowed"] is False],
+        "to_judge": [e["title"] for e in checked if e["allowed"] is None],
+    }
 
 
 def save_plan(store: Store, today: dt.date, *, week: str, sessions: list[PlannedSession]) -> dict[str, Any]:

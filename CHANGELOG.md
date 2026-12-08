@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+Gym equipment profile in `coach-mcp`.
+
+- New tools `set_equipment` (write; the kinds of equipment the athlete can train with and free-text details) and
+  `check_equipment` (read; Hevy exercise titles against the profile). `get_coach_context` returns the profile as
+  `equipment` (`null` until it is saved). The coach instructions make the check a step before every strength
+  proposal: paste the new [docs/coach-instructions.md](docs/coach-instructions.md) into the claude.ai Project.
+- Coach database schema: version 13 (new table `gym_equipment`). Going back: the 13 → 12 procedure in
+  [coach-mcp/README.md](coach-mcp/README.md).
+
 Telegram is removed (decided on 2026-12-07; see section 1 of
 [docs/development-plan.md](docs/development-plan.md)). There is no push channel any more.
 

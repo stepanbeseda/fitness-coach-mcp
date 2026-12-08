@@ -251,6 +251,15 @@ DROP TABLE alert_state;
 DROP TABLE weekly_reports;
 DROP TABLE telegram_inbound;
 """,
+    # Gym equipment: the one profile of what the athlete can train with (catalogue keys as a JSON list, free text).
+    """
+CREATE TABLE gym_equipment (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  available  TEXT NOT NULL CHECK (json_valid(available) AND json_type(available) = 'array'),
+  details    TEXT CHECK (details IS NULL OR length(details) BETWEEN 1 AND 2000),
+  updated_at TEXT NOT NULL
+);
+""",
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -515,6 +524,24 @@ class Store:
             sql += " WHERE status = ?"
             params = (status,)
         return self._all(sql + " ORDER BY id", params)
+
+    # ----------------------------------------------------------- equipment
+
+    def gym_equipment(self) -> dict[str, Any] | None:
+        """The stored profile (``available`` as a list of catalogue keys), None before the first save."""
+        rows = self._all("SELECT available, details, updated_at FROM gym_equipment WHERE id = 1")
+        if not rows:
+            return None
+        return {**rows[0], "available": json.loads(rows[0]["available"])}
+
+    def set_gym_equipment(self, available: Sequence[str], details: str | None) -> None:
+        with self._conn() as conn, conn:
+            conn.execute(
+                "INSERT INTO gym_equipment (id, available, details, updated_at) VALUES (1, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET available = excluded.available, details = excluded.details, "
+                "updated_at = excluded.updated_at",
+                (json.dumps(list(available)), details, _now()),
+            )
 
     # ------------------------------------------------------------ sessions
 
