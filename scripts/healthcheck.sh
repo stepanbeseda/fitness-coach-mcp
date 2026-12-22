@@ -130,20 +130,44 @@ for b in hevy garmin coach; do
   fi
 done
 
-# 4. public path (Funnel) resolved via public DNS
-public_ip="$(curl -fsS --max-time 10 -H 'accept: application/dns-json' \
+# 4. public path (Funnel) resolved via public DNS. The name has several relay addresses run by Tailscale; clients
+# move on to the next one when a relay does not answer, so only silence of all of them, twice, is a problem.
+mapfile -t public_ips < <(curl -fsS --max-time 10 -H 'accept: application/dns-json' \
   "https://cloudflare-dns.com/dns-query?name=${PUBLIC_HOST}&type=A" 2>/dev/null \
-  | jq -r '[.Answer[]? | select(.type==1) | .data][0] // empty' 2>/dev/null || true)"
-if [[ -z "$public_ip" ]]; then
+  | jq -r '.Answer[]? | select(.type==1) | .data' 2>/dev/null || true)
+
+# pub URL: prints "<HTTP code> <relay IP>" of the first relay that answers, "000 -" when none does. Any HTTP
+# answer is final (a wrong code is never retried); only a connection without an answer moves on.
+pub() {
+  local round ip code
+  for round in 1 2; do
+    [[ $round == 1 ]] || sleep 5
+    for ip in "${public_ips[@]}"; do
+      code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --resolve "${PUBLIC_HOST}:443:${ip}" "$1" 2>/dev/null || true)"
+      if [[ "$code" =~ ^[1-9][0-9][0-9]$ ]]; then
+        printf '%s %s' "$code" "$ip"
+        return 0
+      fi
+    done
+  done
+  printf '000 -'
+}
+
+if [[ ${#public_ips[@]} -eq 0 ]]; then
   report_fail funnel-dns "funnel: public DNS returns no A record for $PUBLIC_HOST"
 else
-  pub() { curl -sS --max-time 15 -o /dev/null -w '%{http_code}' --resolve "${PUBLIC_HOST}:443:${public_ip}" "$@" 2>/dev/null || echo 000; }
-  prm="$(pub "$PUBLIC_BASE_URL/.well-known/oauth-protected-resource/garmin/mcp")"
-  authz="$(pub "$PUBLIC_BASE_URL/authorize")"
-  [[ "$prm" == 200 ]] && report_ok "funnel ($public_ip): discovery publicly reachable" \
-                      || report_fail funnel-discovery "funnel ($public_ip): discovery returns HTTP $prm"
-  [[ "$authz" == 403 ]] && report_ok "funnel: login page not publicly reachable (403)" \
-                        || report_fail funnel-login "funnel: /authorize returns HTTP $authz (expected 403)"
+  read -r prm prm_ip <<<"$(pub "$PUBLIC_BASE_URL/.well-known/oauth-protected-resource/garmin/mcp")"
+  read -r authz _ <<<"$(pub "$PUBLIC_BASE_URL/authorize")"
+  case "$prm" in
+    200) report_ok "funnel ($prm_ip): discovery publicly reachable" ;;
+    000) report_fail funnel-discovery "funnel: discovery gets no answer from any relay (${public_ips[*]})" ;;
+    *) report_fail funnel-discovery "funnel ($prm_ip): discovery returns HTTP $prm" ;;
+  esac
+  case "$authz" in
+    403) report_ok "funnel: login page not publicly reachable (403)" ;;
+    000) report_fail funnel-login "funnel: /authorize gets no answer from any relay (expected 403)" ;;
+    *) report_fail funnel-login "funnel: /authorize returns HTTP $authz (expected 403)" ;;
+  esac
 fi
 
 # 5. Garmin tokens
