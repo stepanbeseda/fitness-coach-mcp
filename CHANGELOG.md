@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+`scripts/healthcheck.sh`: no more false Funnel alerts.
+
+- The public path is checked through every Funnel relay address in DNS, in up to two rounds, instead of one try of
+  the first address. A problem is reported only when no relay answers; a wrong HTTP code is still reported at once.
+
 Exercise rotation in `coach-mcp`.
 
 - New read tool `get_exercise_rotation`: per exercise of the stored Hevy history the length of its current run

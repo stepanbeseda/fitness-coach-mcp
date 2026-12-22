@@ -132,6 +132,11 @@ if (( hstdin )); then
   exit 0
 fi
 if (( resolve )); then
+  # relay_down: relay IPs that never answer; relay_flaky: every relay is silent for the first N requests.
+  [[ "$*" =~ :443:([0-9.]+) ]] && relay="${BASH_REMATCH[1]}"
+  printf '%s %s\n' "$relay" "${url##*/}" >> "$FAKE/relay.log"
+  if [[ -f "$FAKE/relay_down" ]] && grep -qxF "$relay" "$FAKE/relay_down"; then printf 000; exit 28; fi
+  if [[ -f "$FAKE/relay_flaky" ]] && (( $(wc -l < "$FAKE/relay.log") <= $(cat "$FAKE/relay_flaky") )); then printf 000; exit 28; fi
   case "$url" in
     *oauth-protected-resource*) if [[ -f "$FAKE/disc_bad" ]]; then printf 500; else printf 200; fi; exit 0 ;;
     */authorize) if [[ -f "$FAKE/authz_bad" ]]; then printf 200; else printf 403; fi; exit 0 ;;
@@ -158,12 +163,14 @@ case "$url" in
       exit 0
     fi ;;
   *cloudflare-dns.com*)
-    if [[ -f "$FAKE/dns_bad" ]]; then echo '{}'; else echo '{"Answer":[{"type":1,"data":"203.0.113.7"}]}'; fi; exit 0 ;;
+    if [[ -f "$FAKE/dns_bad" ]]; then echo '{}'; else echo '{"Answer":[{"type":5,"data":"alias.example."},{"type":1,"data":"203.0.113.7"},{"type":1,"data":"203.0.113.8"}]}'; fi; exit 0 ;;
 esac
 printf 'UNEXPECTED curl %s\n' "$*" >> "$UNEXPECTED_LOG"
 exit 99
 STUB
-chmod +x "$WORK/bin/docker" "$WORK/bin/curl"
+# The pause between two rounds over the relays: logged, not waited for.
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "$FAKE/sleep.log"\n' > "$WORK/bin/sleep"
+chmod +x "$WORK/bin/docker" "$WORK/bin/curl" "$WORK/bin/sleep"
 
 # --- fake repo --------------------------------------------------------------------------------------------
 cp "$SRC/scripts/lib.sh" "$SRC/scripts/healthcheck.sh" "$REPO/scripts/"
@@ -683,6 +690,16 @@ begin h23b
 fake disc_bad; fake authz_bad
 run_hc --quiet --notify
 check "public path keys" '[[ $RC == 1 && "$(state_keys)" == "funnel-discovery,funnel-login" ]]'
+
+begin h22-relay-down; fake relay_down 203.0.113.7; run_hc
+check "one silent relay: the next one answers, no problem" '[[ $RC == 0 ]] && grep -qF "funnel (203.0.113.8): discovery publicly reachable" "$WORK/out" && [[ ! -e "$FAKE/sleep.log" ]]'
+begin h22-relay-flaky; fake relay_flaky 2; run_hc
+check "all relays silent once: the second round answers, no problem" '[[ $RC == 0 && "$(cat "$FAKE/sleep.log")" == 5 ]]'
+begin h22-relay-all; fake relay_down "203.0.113.7${NL}203.0.113.8"; run_hc --quiet --notify
+check "all relays silent twice: both keys, one 4-request search each" '[[ $RC == 1 && "$(state_keys)" == "funnel-discovery,funnel-login" && "$(lines_of "$FAKE/relay.log")" == 8 ]]'
+check "all relays silent: the text names the relays" '[[ "$(state_text funnel-discovery)" == "funnel: discovery gets no answer from any relay (203.0.113.7 203.0.113.8)" ]]'
+begin h22-wrong-code; fake authz_bad; run_hc --quiet --notify
+check "a public login page is reported at the first answer, never retried" '[[ $RC == 1 && "$(state_text funnel-login)" == "funnel: /authorize returns HTTP 200 (expected 403)" && "$(grep -c authorize "$FAKE/relay.log")" == 1 ]]'
 check "exactly one CIMD call site (static)" '[[ "$(grep -c "report_fail \"cimd:" "$SRC/scripts/healthcheck.sh")" == 1 ]]'
 check "no call passes its text as the key (static)" '! grep -qE "report_fail \"[^\"]* " "$SRC/scripts/healthcheck.sh"'
 
