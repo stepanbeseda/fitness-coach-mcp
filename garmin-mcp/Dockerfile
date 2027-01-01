@@ -1,7 +1,7 @@
 # garmin-coach-mcp: curated Garmin Connect MCP server (Streamable HTTP, stateless).
 # Dependencies are installed from hash-locked files (see README.md to regenerate).
 # The base image is a literal pin (no ARG), so Dependabot and scripts/check-pins.sh see it.
-FROM python:3.13-slim@sha256:70729b46c69b4f1e97c4822c1af3df53a1476cf5ddc6c087c0c10bc3a5678c2f AS deps
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS deps
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
